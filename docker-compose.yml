@@ -1,0 +1,50 @@
+services:
+  db:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: "${POSTGRES_USER:-postgres}"
+      POSTGRES_PASSWORD: "${POSTGRES_PASSWORD:-postgres}"
+      POSTGRES_DB: "${POSTGRES_DB:-app_db}"
+    volumes:
+      - refervoice_pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-postgres} -d ${POSTGRES_DB:-app_db}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  db-init:
+    build:
+      context: .
+      dockerfile: Dockerfile
+      target: builder
+    environment:
+      DATABASE_URL: "postgresql://${POSTGRES_USER:-postgres}:${POSTGRES_PASSWORD:-postgres}@db:5432/${POSTGRES_DB:-app_db}?schema=public"
+      OSM_SYNC_QUERY: "${OSM_SYNC_QUERY:-}"
+      DATA_GOV_API_KEY: "${DATA_GOV_API_KEY:-}"
+      DATA_GOV_HOSPITAL_RESOURCE_ID: "${DATA_GOV_HOSPITAL_RESOURCE_ID:-}"
+    command: sh -c "npx prisma db push --skip-generate && if [ -n \"$$OSM_SYNC_QUERY\" ]; then npx tsx prisma/seed.ts \"$$OSM_SYNC_QUERY\"; fi"
+    depends_on:
+      db:
+        condition: service_healthy
+    restart: "no"
+
+  web:
+    build:
+      context: .
+      dockerfile: Dockerfile
+      target: runner
+    ports:
+      - "3000:3000"
+    environment:
+      DATABASE_URL: "postgresql://${POSTGRES_USER:-postgres}:${POSTGRES_PASSWORD:-postgres}@db:5432/${POSTGRES_DB:-app_db}?schema=public"
+      DATA_GOV_API_KEY: "${DATA_GOV_API_KEY:-}"
+      DATA_GOV_HOSPITAL_RESOURCE_ID: "${DATA_GOV_HOSPITAL_RESOURCE_ID:-}"
+      PORT: "3000"
+      HOSTNAME: "0.0.0.0"
+    depends_on:
+      db-init:
+        condition: service_completed_successfully
+
+volumes:
+  refervoice_pgdata:

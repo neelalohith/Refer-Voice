@@ -1,0 +1,126 @@
+generator client {
+  provider      = "prisma-client-js"
+  binaryTargets = ["native", "linux-musl-openssl-3.0.x", "linux-musl-arm64-openssl-3.0.x"]
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+enum FacilityLevel {
+  PHC
+  CHC
+  DH
+  MC
+  Private
+}
+
+enum FacilityRole {
+  referrer
+  receiver
+}
+
+enum CapacityStatus {
+  available
+  limited
+  unavailable
+}
+
+enum UrgencyLevel {
+  RED
+  AMBER
+  GREEN
+}
+
+enum ReferralStatus {
+  draft
+  sent
+  seen
+  accepted
+  need_info
+  declined
+  outcome
+}
+
+model Facility {
+  id                   String         @id
+  name                 String
+  level                FacilityLevel
+  role                 FacilityRole
+  lat                  Float
+  lon                  Float
+  services             String[]
+  schemes              String[]
+  capacity             CapacityStatus @default(available)
+  beds                 Int            @default(0)
+  phone                String         @default("")
+  address              String
+  source               String         @default("manual")
+  osmId                String?        @unique
+  operator             String?
+  capabilitiesVerified Boolean        @default(false)
+  updatedAt            DateTime       @updatedAt
+  createdAt            DateTime       @default(now())
+  outgoingReferrals    Referral[]     @relation("ReferrerFacility")
+  incomingReferrals    Referral[]     @relation("ChosenFacility")
+
+  @@index([role])
+  @@index([capacity])
+}
+
+model Referral {
+  id                 String             @id
+  createdAt          DateTime           @default(now())
+  updatedAt          DateTime           @updatedAt
+  referrerFacilityId String?
+  referrerFacility   Facility?          @relation("ReferrerFacility", fields: [referrerFacilityId], references: [id])
+  originLat          Float?
+  originLon          Float?
+  originLabel        String?
+  chosenFacilityId   String?
+  chosenFacility     Facility?          @relation("ChosenFacility", fields: [chosenFacilityId], references: [id])
+  language           String             @default("hi")
+  transcript         String
+  patientName        String?
+  age                Int?
+  sex                String?
+  gestationWeeks     Int?
+  chiefComplaint     String?
+  onsetTime          String?
+  bpSys              Int?
+  bpDia              Int?
+  pulse              Int?
+  spo2               Int?
+  temp               Float?
+  treatmentGiven     String[]
+  reason             String?
+  serviceNeeded      String[]
+  urgency            UrgencyLevel?
+  scheme             String?
+  callback           String?
+  transport          String?
+  missingCritical    String[]
+  status             ReferralStatus     @default(draft)
+  noteSeconds        Int?
+  outcomeText        String?
+  hasAudio           Boolean            @default(false)
+  audioMimeType      String?
+  audioData          Bytes?
+  timeline           ReferralTimeline[]
+
+  @@index([status])
+  @@index([createdAt])
+}
+
+model ReferralTimeline {
+  id         String         @id @default(cuid())
+  referralId String
+  referral   Referral       @relation(fields: [referralId], references: [id], onDelete: Cascade)
+  event      String
+  status     ReferralStatus
+  note       String?
+  at         DateTime       @default(now())
+
+  @@index([referralId, at])
+}
