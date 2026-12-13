@@ -1,7 +1,9 @@
 import crypto from 'node:crypto';
 import { UrgencyLevel } from '@prisma/client';
 import { NextRequest, NextResponse } from 'next/server';
+import { canUserAccessReferral, getServerSession } from '@/lib/auth';
 import { createEmptyFields, getMissingCritical, mergeFields } from '@/lib/extract';
+import { computeDefaultExpiry, generateTokenNonce, PHI_SECURITY_HEADERS } from '@/lib/privacy';
 import { prisma } from '@/lib/prisma';
 import { computeDashboardStats, serializeReferral } from '@/lib/serializers';
 import { LanguageCode, ReferralFields } from '@/lib/types';
@@ -23,25 +25,68 @@ function sanitizeFields(
 
 export async function GET() {
   try {
+    const user = await getServerSession();
+    if (!user) {
+      return NextResponse.json(
+        { error: 'Authentication required to view referrals.' },
+        { status: 401, headers: PHI_SECURITY_HEADERS }
+      );
+    }
+
+    const where =
+      user.role === 'ADMIN'
+        ? {}
+        : user.role === 'REFERRER'
+        ? {
+            OR: [
+              { createdByUserId: user.id },
+              ...(user.facilityId ? [{ referrerFacilityId: user.facilityId }] : []),
+            ],
+          }
+        : user.facilityId
+        ? { chosenFacilityId: user.facilityId, status: { not: 'draft' as const } }
+        : { id: '__none__' };
+
     const rows = await prisma.referral.findMany({
+      where,
       orderBy: { createdAt: 'desc' },
       include: {
         timeline: true,
         referrerFacility: true,
         chosenFacility: true,
+        transferAttempts: true,
       },
     });
-    const referrals = rows.map((row) => serializeReferral(row));
+    const referrals = rows.map((row) =>
+      serializeReferral(row, {
+        maskPii: user.role === 'ADMIN',
+        includeAccessToken: user.role === 'REFERRER' || user.role === 'RECEIVER',
+        includeReceiverToken: user.role === 'RECEIVER',
+      })
+    );
     const stats = computeDashboardStats(referrals);
-    return NextResponse.json({ referrals, stats });
+    return NextResponse.json({ referrals, stats }, { headers: PHI_SECURITY_HEADERS });
   } catch (err) {
     const msg = err instanceof Error ? err.message : 'Unable to load referrals.';
-    return NextResponse.json({ error: msg }, { status: 500 });
+    return NextResponse.json({ error: msg }, { status: 500, headers: PHI_SECURITY_HEADERS });
   }
 }
 
 export async function POST(req: NextRequest) {
   try {
+    const user = await getServerSession();
+    if (!user) {
+      return NextResponse.json(
+        { error: 'Sign in as a Referring Clinician to create referrals.' },
+        { status: 401, headers: PHI_SECURITY_HEADERS }
+      );
+    }
+    if (user.role !== 'REFERRER' && user.role !== 'ADMIN') {
+      return NextResponse.json(
+        { error: 'Only Referring Clinicians or District Admins can create referrals.' },
+        { status: 403, headers: PHI_SECURITY_HEADERS }
+      );
+    }
     const body = (await req.json()) as {
       id?: string;
       referrerFacilityId?: string | null;
@@ -167,14 +212,18 @@ export async function POST(req: NextRequest) {
           },
         });
 
-        return NextResponse.json({ referral: serializeReferral(updated) });
+        return NextResponse.json(
+          { referral: serializeReferral(updated, { includeAccessToken: true }) },
+          { headers: PHI_SECURITY_HEADERS }
+        );
       }
     }
 
-    const newId = body.id || `ref-${crypto.randomBytes(4).toString('hex')}`;
+    const newId = body.id || `ref-${crypto.randomBytes(6).toString('hex')}`;
     const created = await prisma.referral.create({
       data: {
         id: newId,
+        createdByUserId: user.id,
         referrerFacilityId,
         originLat,
         originLon,
@@ -203,6 +252,8 @@ export async function POST(req: NextRequest) {
         missingCritical,
         status: 'draft',
         noteSeconds,
+        accessTokenNonce: generateTokenNonce(),
+        accessTokenExpiresAt: computeDefaultExpiry(),
         timeline: {
           create: {
             event: 'Draft created',
@@ -217,7 +268,10 @@ export async function POST(req: NextRequest) {
       },
     });
 
-    return NextResponse.json({ referral: serializeReferral(created) }, { status: 201 });
+    return NextResponse.json(
+      { referral: serializeReferral(created, { includeAccessToken: true }) },
+      { status: 201, headers: PHI_SECURITY_HEADERS }
+    );
   } catch (err) {
     const msg = err instanceof Error ? err.message : 'Unable to save referral.';
     return NextResponse.json({ error: msg }, { status: 500 });

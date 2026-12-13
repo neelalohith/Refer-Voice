@@ -259,3 +259,59 @@ export async function fetchDashboardReferrals(): Promise<{
 }> {
   return apiJson('/api/referrals', { cache: 'no-store' });
 }
+
+export async function manageReferralAccess(
+  referralId: string,
+  action: 'revoke' | 'rotate',
+  ttlHours?: number
+): Promise<{ referral: ReferralDTO }> {
+  return apiJson(`/api/referrals/${encodeURIComponent(referralId)}/access`, {
+    method: 'POST',
+    body: JSON.stringify({ action, ttlHours }),
+  });
+}
+
+export async function fetchSttStatus(): Promise<{
+  configured: boolean;
+  provider: 'groq-whisper' | 'custom-whisper' | 'browser';
+  model: string | null;
+}> {
+  return apiJson('/api/transcribe', { cache: 'no-store' });
+}
+
+export async function transcribeAudioClip(
+  audioBlob: Blob,
+  language?: LanguageCode | string,
+  mode: 'referral' | 'outcome' = 'referral'
+): Promise<{
+  transcript: string;
+  detectedLanguage: string | null;
+  model: string;
+  provider: string;
+}> {
+  const form = new FormData();
+  form.append('audio', audioBlob, 'recording.webm');
+  if (language) form.append('language', language);
+  form.append('mode', mode);
+
+  const res = await fetch('/api/transcribe', {
+    method: 'POST',
+    body: form,
+  });
+  const data = (await res.json().catch(() => ({}))) as {
+    transcript?: string;
+    detectedLanguage?: string | null;
+    model?: string;
+    provider?: string;
+    error?: string;
+  };
+  if (!res.ok) {
+    throw new Error(data.error || `Transcription failed (${res.status})`);
+  }
+  return {
+    transcript: data.transcript || '',
+    detectedLanguage: data.detectedLanguage ?? null,
+    model: data.model || 'whisper-large-v3-turbo',
+    provider: data.provider || 'groq-whisper',
+  };
+}

@@ -1,4 +1,10 @@
 import { NextRequest, NextResponse } from 'next/server';
+import { getServerSession } from '@/lib/auth';
+import {
+  extractTokenFromRequest,
+  PHI_SECURITY_HEADERS,
+  verifyReferralAccessToken,
+} from '@/lib/privacy';
 import { prisma } from '@/lib/prisma';
 import { serializeReferral } from '@/lib/serializers';
 import { isCurrentAttemptAuthorized } from '@/lib/transfer-attempt';
@@ -23,8 +29,25 @@ export async function POST(
     }
 
     const body = (await req.json()) as { text?: unknown; attemptId?: unknown; receiverToken?: unknown };
-    if (!isCurrentAttemptAuthorized(existing.transferAttempts, body.attemptId, body.receiverToken)) {
-      return NextResponse.json({ error: 'This receiving link belongs to an earlier transfer attempt.' }, { status: 409 });
+    const user = await getServerSession();
+    const hmacCheck = verifyReferralAccessToken({
+      referralId: existing.id,
+      nonce: existing.accessTokenNonce,
+      token: extractTokenFromRequest(req),
+      expiresAt: existing.accessTokenExpiresAt,
+      revokedAt: existing.accessRevokedAt,
+    });
+    const attemptOk =
+      Boolean(body.attemptId && body.receiverToken) &&
+      isCurrentAttemptAuthorized(existing.transferAttempts, body.attemptId, body.receiverToken);
+    const roleOk =
+      user?.role === 'RECEIVER' &&
+      Boolean(user.facilityId && user.facilityId === existing.chosenFacilityId);
+    if (!attemptOk && !hmacCheck.valid && !roleOk) {
+      return NextResponse.json(
+        { error: 'Unauthorized outcome submission or superseded transfer attempt.' },
+        { status: 403, headers: PHI_SECURITY_HEADERS }
+      );
     }
     const active = existing.transferAttempts.length
       ? existing.transferAttempts.reduce((latest, item) => item.sequence > latest.sequence ? item : latest)

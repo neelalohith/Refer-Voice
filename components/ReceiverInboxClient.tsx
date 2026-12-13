@@ -140,9 +140,12 @@ export function ReceiverInboxClient({
             const urgency = ref.fields.urgency || 'GREEN';
             const badgeVariant =
               urgency === 'RED' ? 'critical' : urgency === 'AMBER' ? 'warning' : 'success';
-            const href = ref.accessToken
-              ? `/r/${ref.id}?t=${encodeURIComponent(ref.accessToken)}`
-              : `/r/${ref.id}`;
+            const href =
+              ref.activeAttempt?.receiverToken
+                ? `/r/${ref.id}?attempt=${encodeURIComponent(ref.activeAttempt.id)}&token=${encodeURIComponent(ref.activeAttempt.receiverToken)}`
+                : ref.accessToken
+                ? `/r/${ref.id}?t=${encodeURIComponent(ref.accessToken)}`
+                : `/r/${ref.id}`;
 
             return (
               <Card key={ref.id} className="shadow-sm">

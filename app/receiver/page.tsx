@@ -55,6 +55,7 @@ export default async function ReceiverInboxPage() {
             timeline: true,
             referrerFacility: true,
             chosenFacility: true,
+            transferAttempts: true,
           },
         })
       : Promise.resolve([]),
@@ -63,7 +64,9 @@ export default async function ReceiverInboxPage() {
       : Promise.resolve(null),
   ]);
 
-  const referrals = rows.map((r) => serializeReferral(r, { includeAccessToken: true }));
+  const referrals = rows.map((r) =>
+    serializeReferral(r, { includeAccessToken: true, includeReceiverToken: true })
+  );
   const assignedFacility = assignedFacilityRow ? serializeFacility(assignedFacilityRow) : null;
 
   return (

@@ -17,13 +17,13 @@ services:
     build:
       context: .
       dockerfile: Dockerfile
-      target: builder
+      target: migrator
     environment:
       DATABASE_URL: "postgresql://${POSTGRES_USER:-postgres}:${POSTGRES_PASSWORD:-postgres}@db:5432/${POSTGRES_DB:-app_db}?schema=public"
       OSM_SYNC_QUERY: "${OSM_SYNC_QUERY:-}"
       DATA_GOV_API_KEY: "${DATA_GOV_API_KEY:-}"
       DATA_GOV_HOSPITAL_RESOURCE_ID: "${DATA_GOV_HOSPITAL_RESOURCE_ID:-}"
-    command: sh -c "npx prisma db execute --file prisma/postgis-extension.sql --schema prisma/schema.prisma && npx prisma db push --skip-generate && npx prisma db execute --file prisma/postgis.sql --schema prisma/schema.prisma && if [ -n \"$$OSM_SYNC_QUERY\" ]; then npx tsx prisma/seed.ts \"$$OSM_SYNC_QUERY\"; fi"
+    command: sh -c "npx prisma db execute --file prisma/postgis-extension.sql --schema prisma/schema.prisma && npx prisma db push --skip-generate && npx prisma db execute --file prisma/postgis.sql --schema prisma/schema.prisma && npx tsx prisma/seed.ts"
     depends_on:
       db:
         condition: service_healthy
@@ -44,6 +44,11 @@ services:
       DATABASE_URL: "postgresql://${POSTGRES_USER:-postgres}:${POSTGRES_PASSWORD:-postgres}@db:5432/${POSTGRES_DB:-app_db}?schema=public"
       DATA_GOV_API_KEY: "${DATA_GOV_API_KEY:-}"
       DATA_GOV_HOSPITAL_RESOURCE_ID: "${DATA_GOV_HOSPITAL_RESOURCE_ID:-}"
+      GROQ_API_KEY: "${GROQ_API_KEY:-}"
+      STT_API_URL: "${STT_API_URL:-}"
+      STT_MODEL: "${STT_MODEL:-whisper-large-v3-turbo}"
+      LLM_API_URL: "${LLM_API_URL:-}"
+      LLM_MODEL: "${LLM_MODEL:-openai/gpt-oss-120b}"
       REFERRAL_ACK_TIMEOUT_MS: "${REFERRAL_ACK_TIMEOUT_MS:-300000}"
       HOSPITAL_SEARCH_RADII_KM: "${HOSPITAL_SEARCH_RADII_KM:-50,250,1000,5000}"
       PORT: "3000"

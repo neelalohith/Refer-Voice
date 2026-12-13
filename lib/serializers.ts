@@ -1,5 +1,6 @@
 import type { Facility, Referral, ReferralTimeline } from '@prisma/client';
 import { formatUpdatedAgo } from './match';
+import { createReferralAccessToken, maskPatientName, maskPhoneNumber } from './privacy';
 import {
   DashboardStats,
   FacilityDTO,
@@ -48,7 +49,16 @@ export type ReferralWithRelations = Referral & {
   }>;
 };
 
-export function serializeReferral(row: ReferralWithRelations, includeReceiverToken = false): ReferralDTO {
+export function serializeReferral(
+  row: ReferralWithRelations,
+  options?: boolean | { maskPii?: boolean; includeAccessToken?: boolean; includeReceiverToken?: boolean }
+): ReferralDTO {
+  const includeReceiverToken =
+    typeof options === 'boolean' ? options : Boolean(options?.includeReceiverToken);
+  const maskPii = typeof options === 'object' ? Boolean(options?.maskPii) : false;
+  const includeAccessToken =
+    typeof options === 'object' ? Boolean(options?.includeAccessToken) : false;
+
   const fallbackOrigin =
     row.originLabel ||
     (row.originLat != null && row.originLon != null
@@ -62,7 +72,7 @@ export function serializeReferral(row: ReferralWithRelations, includeReceiverTok
   );
 
   const fields = {
-    patientName: row.patientName,
+    patientName: maskPii ? maskPatientName(row.patientName) : row.patientName,
     age: row.age,
     sex: (row.sex as 'F' | 'M' | 'O' | null) ?? null,
     gestationWeeks: row.gestationWeeks,
@@ -80,9 +90,14 @@ export function serializeReferral(row: ReferralWithRelations, includeReceiverTok
     serviceNeeded: row.serviceNeeded,
     urgency: urgencyConfirmed && clinicalReviewConfirmed ? row.urgency : null,
     scheme: row.scheme,
-    callback: row.callback,
+    callback: maskPii ? maskPhoneNumber(row.callback) : row.callback,
     transport: row.transport,
   };
+
+  const accessToken =
+    includeAccessToken && row.accessTokenNonce && !row.accessRevokedAt
+      ? createReferralAccessToken(row.id, row.accessTokenNonce)
+      : null;
 
   return {
     id: row.id,
@@ -93,7 +108,7 @@ export function serializeReferral(row: ReferralWithRelations, includeReceiverTok
     originLon: row.originLon,
     originLabel: row.originLabel,
     language: row.language as LanguageCode,
-    transcript: row.transcript,
+    transcript: maskPii ? '[Protected PHI — open authorized referral link]' : row.transcript,
     fields,
     missingCritical: getMissingCritical(fields, row.transcript),
     urgencyConfirmed,
@@ -114,6 +129,12 @@ export function serializeReferral(row: ReferralWithRelations, includeReceiverTok
     outcomeText: row.outcomeText,
     hasAudio: row.hasAudio,
     audioMimeType: row.audioMimeType,
+    accessToken,
+    accessTokenExpiresAt: row.accessTokenExpiresAt?.toISOString() ?? null,
+    accessRevokedAt: row.accessRevokedAt?.toISOString() ?? null,
+    accessCount: row.accessCount,
+    lastAccessedAt: row.lastAccessedAt?.toISOString() ?? null,
+    piiMasked: maskPii,
     activeAttempt: row.transferAttempts?.length
       ? (() => {
           const attempt = [...row.transferAttempts].sort(

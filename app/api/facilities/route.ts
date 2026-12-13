@@ -1,6 +1,7 @@
 import crypto from 'node:crypto';
 import { CapacityStatus, FacilityLevel, FacilityRole } from '@prisma/client';
 import { NextRequest, NextResponse } from 'next/server';
+import { getServerSession } from '@/lib/auth';
 import { VALID_CAPACITIES } from '@/lib/constants';
 import { prisma } from '@/lib/prisma';
 import { serializeFacility } from '@/lib/serializers';
@@ -27,6 +28,13 @@ export async function GET() {
 
 export async function POST(req: NextRequest) {
   try {
+    const user = await getServerSession();
+    if (!user || user.role !== 'ADMIN') {
+      return NextResponse.json(
+        { error: 'District Admin role is required to register facilities.' },
+        { status: user ? 403 : 401 }
+      );
+    }
     const body = (await req.json()) as {
       name?: unknown;
       level?: unknown;

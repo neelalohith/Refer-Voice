@@ -66,10 +66,12 @@ import { Textarea } from '@/components/ui/textarea';
 import { Waveform } from '@/components/Waveform';
 import {
   extractTranscript,
+  fetchSttStatus,
   matchHospitals,
   saveReferralDraft,
   sendReferral,
   syncOsmFacilities,
+  transcribeAudioClip,
   uploadReferralAudio,
 } from '@/lib/api';
 import {
@@ -263,6 +265,13 @@ export function CaptureFlow({ facilities }: { facilities: FacilityDTO[] }) {
   const [interimText, setInterimText] = useState('');
   const [isListening, setIsListening] = useState(false);
   const [speechSupported, setSpeechSupported] = useState(true);
+  const [sttEngine, setSttEngine] = useState<{
+    configured: boolean;
+    provider: 'groq-whisper' | 'custom-whisper' | 'browser';
+    model: string | null;
+  }>({ configured: false, provider: 'browser', model: null });
+  const [transcribingExternal, setTranscribingExternal] = useState(false);
+  const recordingPrefixRef = useRef('');
   const [speechNotice, setSpeechNotice] = useState<string | null>(null);
   const [unclearSpeechWarning, setUnclearSpeechWarning] = useState<string | null>(null);
   const [spokenCaption, setSpokenCaption] = useState<string | null>(null);
@@ -310,13 +319,25 @@ export function CaptureFlow({ facilities }: { facilities: FacilityDTO[] }) {
   const [savedOfflineNotice, setSavedOfflineNotice] = useState(false);
 
   useEffect(() => {
-    setSpeechSupported(isSpeechRecognitionSupported());
+    const browserSupported = isSpeechRecognitionSupported();
+    setSpeechSupported(browserSupported);
     setDictionary(loadPersonalDictionary());
-    if (!isSpeechRecognitionSupported()) {
-      setSpeechNotice(
-        'Web Speech API is unavailable in this browser (requires Chrome on localhost/HTTPS). Enter notes via keyboard or external dictation (e.g., Wispr Flow).'
-      );
-    }
+    fetchSttStatus()
+      .then((status) => {
+        setSttEngine(status);
+        if (!status.configured && !browserSupported) {
+          setSpeechNotice(
+            'Web Speech API is unavailable in this browser (requires Chrome on localhost/HTTPS) and GROQ_API_KEY is not set. Enter notes via keyboard or set GROQ_API_KEY for Whisper Large v3.'
+          );
+        }
+      })
+      .catch(() => {
+        if (!browserSupported) {
+          setSpeechNotice(
+            'Web Speech API is unavailable in this browser (requires Chrome on localhost/HTTPS). Enter notes via keyboard or external dictation.'
+          );
+        }
+      });
   }, []);
 
   useEffect(() => {
@@ -361,11 +382,12 @@ export function CaptureFlow({ facilities }: { facilities: FacilityDTO[] }) {
       speechHandleRef.current = null;
     }
 
+    let recordedBlob: Blob | null = null;
     if (audioRecorderRef.current) {
-      const blob = await audioRecorderRef.current.stop();
+      recordedBlob = await audioRecorderRef.current.stop();
       audioRecorderRef.current = null;
-      if (blob && blob.size > 0) {
-        setAudioBlob(blob);
+      if (recordedBlob && recordedBlob.size > 0) {
+        setAudioBlob(recordedBlob);
       }
     }
 
@@ -382,61 +404,102 @@ export function CaptureFlow({ facilities }: { facilities: FacilityDTO[] }) {
       setTranscript(next);
     }
 
+    if (sttEngine.configured && recordedBlob && recordedBlob.size > 0) {
+      setTranscribingExternal(true);
+      setSpeechNotice(null);
+      try {
+        const res = await transcribeAudioClip(recordedBlob, language, 'referral');
+        if (res.transcript.trim()) {
+          const combined = [recordingPrefixRef.current, res.transcript.trim()]
+            .filter(Boolean)
+            .join(' ')
+            .trim();
+          liveTranscriptRef.current = combined;
+          setTranscript(combined);
+          setLastConfidence(0.95);
+        }
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : 'External Whisper transcription failed.';
+        setSpeechNotice(
+          liveTranscriptRef.current.trim()
+            ? `${msg} Kept browser Web Speech transcript.`
+            : msg
+        );
+      } finally {
+        setTranscribingExternal(false);
+      }
+    }
+
     return liveTranscriptRef.current;
-  }, []);
+  }, [language, sttEngine.configured]);
 
   const startRecordingSession = async () => {
     setUnclearSpeechWarning(null);
     setErrorMsg(null);
+    setSpeechNotice(null);
     if (!startTimeRef.current) {
       startTimeRef.current = Date.now();
     }
 
-    if (!isSpeechRecognitionSupported()) {
+    const browserSupported = isSpeechRecognitionSupported();
+    if (!sttEngine.configured && !browserSupported) {
       setSpeechSupported(false);
       setSpeechNotice(
-        'Web Speech API is not supported in this browser. Type or dictate directly into the clinical transcript field.'
+        'Web Speech API is not supported in this browser and GROQ_API_KEY is not set. Type directly into the clinical transcript field.'
       );
       return;
     }
 
     const basePrefix = liveTranscriptRef.current.trim();
+    recordingPrefixRef.current = basePrefix;
     setUsedVoiceCapture(true);
     setLastConfidence(null);
 
-    const handle = startSpeechSession({
-      language,
-      autoRestart: true,
-      onResult: ({ transcript: spokenFinal, interim, confidence }) => {
-        const combined = [basePrefix, spokenFinal].filter(Boolean).join(' ').trim();
-        liveTranscriptRef.current = combined;
-        setTranscript(combined);
-        setInterimText(interim);
-        if (confidence !== null) {
-          setLastConfidence(confidence);
-        }
-      },
-      onError: (code, msg) => {
-        if (code === 'not-allowed' || code === 'service-not-allowed' || code === 'audio-capture') {
-          setSpeechNotice(msg);
-          setIsListening(false);
-        } else if (code !== 'no-speech') {
-          setSpeechNotice(msg);
-        }
-      },
-      onEnd: () => {
-        setIsListening(false);
-        setInterimText('');
-      },
+    const rec = await startAudioClipRecorder((autoBlob) => {
+      if (autoBlob) setAudioBlob(autoBlob);
     });
+    audioRecorderRef.current = rec;
 
-    if (handle) {
-      speechHandleRef.current = handle;
-      setIsListening(true);
-      const rec = await startAudioClipRecorder((autoBlob) => {
-        if (autoBlob) setAudioBlob(autoBlob);
+    if (browserSupported) {
+      const handle = startSpeechSession({
+        language,
+        autoRestart: true,
+        onResult: ({ transcript: spokenFinal, interim, confidence }) => {
+          const combined = [basePrefix, spokenFinal].filter(Boolean).join(' ').trim();
+          liveTranscriptRef.current = combined;
+          setTranscript(combined);
+          setInterimText(interim);
+          if (confidence !== null) {
+            setLastConfidence(confidence);
+          }
+        },
+        onError: (code, msg) => {
+          if (code === 'not-allowed' || code === 'service-not-allowed' || code === 'audio-capture') {
+            if (!sttEngine.configured) {
+              setSpeechNotice(msg);
+              setIsListening(false);
+            }
+          } else if (code !== 'no-speech' && !sttEngine.configured) {
+            setSpeechNotice(msg);
+          }
+        },
+        onEnd: () => {
+          if (!sttEngine.configured) {
+            setIsListening(false);
+            setInterimText('');
+          }
+        },
       });
-      audioRecorderRef.current = rec;
+
+      if (handle) {
+        speechHandleRef.current = handle;
+      }
+    }
+
+    if (rec || speechHandleRef.current) {
+      setIsListening(true);
+    } else {
+      setSpeechNotice('Microphone permission was denied or no microphone was detected.');
     }
   };
 
@@ -1368,16 +1431,30 @@ export function CaptureFlow({ facilities }: { facilities: FacilityDTO[] }) {
                   : 'border-slate-200 bg-slate-50/60'
               )}
             >
+              <Badge variant={sttEngine.configured ? 'success' : 'outline'}>
+                <Mic className="h-3 w-3" />
+                <span>
+                  {sttEngine.configured
+                    ? `Multilingual STT: ${sttEngine.model || 'whisper-large-v3-turbo'}`
+                    : 'STT: Browser Web Speech (Add GROQ_API_KEY for Whisper Large v3)'}
+                </span>
+              </Badge>
               <Button
                 type="button"
                 variant={isListening ? 'destructive' : 'default'}
                 size="xl"
                 className="w-full max-w-md shadow-sm"
                 onClick={handleToggleMic}
-                disabled={!speechSupported && !isListening}
+                disabled={transcribingExternal || (!sttEngine.configured && !speechSupported && !isListening)}
               >
                 <Waveform active={isListening} />
-                <span>{isListening ? 'Stop Recording Note' : 'Start Microphone & Dictate'}</span>
+                <span>
+                  {transcribingExternal
+                    ? 'Transcribing with Whisper Large v3...'
+                    : isListening
+                    ? 'Stop Recording Note'
+                    : 'Start Microphone & Dictate'}
+                </span>
               </Button>
               <p className="text-xs text-slate-500">
                 {isListening

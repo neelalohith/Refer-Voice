@@ -181,6 +181,7 @@ export function sanitizeAiTriagePayload(raw: unknown): {
         reason:
           suggReason ||
           `AI clinical triage categorized this case as ${suggLevel} based on extracted vitals and presentation.`,
+        missingCritical: [],
       }
     : null;
 

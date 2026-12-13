@@ -1,4 +1,10 @@
 import { NextRequest, NextResponse } from 'next/server';
+import { canUserAccessReferral, getServerSession } from '@/lib/auth';
+import {
+  extractTokenFromRequest,
+  PHI_SECURITY_HEADERS,
+  verifyReferralAccessToken,
+} from '@/lib/privacy';
 import { prisma } from '@/lib/prisma';
 import { isCurrentAttemptAuthorized } from '@/lib/transfer-attempt';
 
@@ -11,13 +17,26 @@ export async function POST(
   context: { params: Promise<{ id: string }> }
 ) {
   try {
+    const user = await getServerSession();
+    if (!user) {
+      return NextResponse.json(
+        { error: 'Authentication required to upload referral audio.' },
+        { status: 401, headers: PHI_SECURITY_HEADERS }
+      );
+    }
     const { id } = await context.params;
     const existing = await prisma.referral.findUnique({
       where: { id },
-      select: { id: true },
+      select: { id: true, createdByUserId: true, referrerFacilityId: true, chosenFacilityId: true },
     });
     if (!existing) {
       return NextResponse.json({ error: `Referral not found: ${id}` }, { status: 404 });
+    }
+    if (!canUserAccessReferral(user, existing) || user.role === 'RECEIVER') {
+      return NextResponse.json(
+        { error: 'Forbidden: cannot upload audio to this referral.' },
+        { status: 403, headers: PHI_SECURITY_HEADERS }
+      );
     }
 
     const contentType = req.headers.get('content-type') || '';
@@ -89,10 +108,31 @@ export async function GET(
     });
 
     if (!row) {
-      return NextResponse.json({ error: `Referral not found: ${id}` }, { status: 404 });
+      return NextResponse.json(
+        { error: `Referral not found: ${id}` },
+        { status: 404, headers: PHI_SECURITY_HEADERS }
+      );
     }
-    if (!isCurrentAttemptAuthorized(row.transferAttempts, attemptId, receiverToken)) {
-      return NextResponse.json({ error: 'This recording link belongs to an earlier transfer attempt.' }, { status: 409 });
+    const user = await getServerSession();
+    const hmacCheck = verifyReferralAccessToken({
+      referralId: row.id,
+      nonce: row.accessTokenNonce,
+      token: extractTokenFromRequest(req),
+      expiresAt: row.accessTokenExpiresAt,
+      revokedAt: row.accessRevokedAt,
+    });
+    const attemptOk =
+      Boolean(attemptId && receiverToken) &&
+      isCurrentAttemptAuthorized(row.transferAttempts, attemptId, receiverToken);
+    const authorized =
+      attemptOk ||
+      hmacCheck.valid ||
+      (user?.role !== 'ADMIN' && canUserAccessReferral(user, row));
+    if (!authorized) {
+      return NextResponse.json(
+        { error: 'Unauthorized audio access.' },
+        { status: 403, headers: PHI_SECURITY_HEADERS }
+      );
     }
     if (!row.hasAudio || !row.audioData) {
       return NextResponse.json(

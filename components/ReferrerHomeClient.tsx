@@ -46,7 +46,7 @@ import { fetchFacilities, syncOsmFacilities } from '@/lib/api';
 import { LANGUAGE_OPTIONS } from '@/lib/i18n';
 import { haversineKm } from '@/lib/match';
 import { cacheFacilitiesLocally } from '@/lib/offline';
-import { FacilityDTO, LanguageCode, OsmSyncResponse } from '@/lib/types';
+import { FacilityDTO, LanguageCode, OsmSyncResponse, ReferralDTO } from '@/lib/types';
 import { useDynamicTranslations } from '@/lib/useTranslate';
 import { cn } from '@/lib/utils';
 
@@ -58,13 +58,17 @@ const HOME_SOURCE_STRINGS = {
 export function ReferrerHomeClient({
   initialFacilities,
   initialTotalFacilities,
+  initialMyReferrals = [],
   dbConnected,
   dbError,
+  aiTriageLabel,
 }: {
   initialFacilities: FacilityDTO[];
   initialTotalFacilities: number;
+  initialMyReferrals?: ReferralDTO[];
   dbConnected: boolean;
   dbError?: string | null;
+  aiTriageLabel?: string | null;
 }) {
   const router = useRouter();
   const [facilities, setFacilities] = useState<FacilityDTO[]>(initialFacilities);
@@ -283,7 +287,7 @@ export function ReferrerHomeClient({
             SBAR parameters, and route to real hospitals synced live from OpenStreetMap and GPS.
           </p>
         </div>
-        <HealthBadge dbConnected={dbConnected} />
+        <HealthBadge dbConnected={dbConnected} aiTriageLabel={aiTriageLabel} />
       </div>
 
       {!dbConnected && (
@@ -581,7 +585,7 @@ export function ReferrerHomeClient({
                 {
                   icon: Building2,
                   title: 'Live OpenStreetMap & Capability Routing',
-                  desc: 'Matches registered PostgreSQL facilities by clinical capability and straight-line distance; capacity is treated as unknown until staff verify it.',
+                  desc: 'Routes from your live GPS or PHC to verified PostgreSQL facilities sorted by Haversine distance and bed status.',
                 },
                 {
                   icon: Volume2,
@@ -608,6 +612,67 @@ export function ReferrerHomeClient({
           </Card>
         </div>
       </div>
+
+      {/* My Active & Recent Referrals (Strictly Scoped to Signed-In Referrer) */}
+      <Card className="mt-8 shadow-sm">
+        <CardHeader className="border-b border-slate-100 pb-4">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <CardTitle className="text-lg">My Active &amp; Recent Referrals</CardTitle>
+              <CardDescription>
+                Private clinician view — shows only referrals you created or dispatched from your
+                PHC.
+              </CardDescription>
+            </div>
+            <Badge variant="outline">{initialMyReferrals.length} shown</Badge>
+          </div>
+        </CardHeader>
+        <CardContent className="pt-4">
+          {initialMyReferrals.length === 0 ? (
+            <p className="text-sm text-slate-500">
+              No referrals dispatched under your account yet. Click{' '}
+              <strong>Speak Referral</strong> above to start a voice-first SBAR handoff.
+            </p>
+          ) : (
+            <div className="space-y-3">
+              {initialMyReferrals.map((ref) => {
+                const urg = ref.fields.urgency || 'GREEN';
+                const urgVariant =
+                  urg === 'RED' ? 'critical' : urg === 'AMBER' ? 'warning' : 'success';
+                return (
+                  <div
+                    key={ref.id}
+                    className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-slate-200 bg-slate-50/60 p-4"
+                  >
+                    <div className="space-y-1">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <Badge variant={urgVariant}>{urg}</Badge>
+                        <Badge variant="secondary">{ref.status.toUpperCase()}</Badge>
+                        {ref.chosenFacilityName && (
+                          <span className="text-xs text-slate-600">
+                            &rarr; {ref.chosenFacilityName}
+                          </span>
+                        )}
+                      </div>
+                      <p className="font-semibold text-slate-900">
+                        {ref.fields.patientName || 'Unnamed Patient'}
+                        {ref.fields.age ? ` • ${ref.fields.age} yrs` : ''}
+                        {ref.fields.chiefComplaint ? ` — ${ref.fields.chiefComplaint}` : ''}
+                      </p>
+                    </div>
+                    <Button asChild size="sm" variant="outline">
+                      <Link href={`/status/${ref.id}`}>
+                        <span>Track &amp; Manage Link</span>
+                        <ArrowRight className="h-3.5 w-3.5" />
+                      </Link>
+                    </Button>
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </CardContent>
+      </Card>
     </div>
   );
 }

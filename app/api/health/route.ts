@@ -1,9 +1,11 @@
 import { NextResponse } from 'next/server';
+import { getAiTriageConfig } from '@/lib/ai-triage';
 import { prisma } from '@/lib/prisma';
 
 export const dynamic = 'force-dynamic';
 
 export async function GET() {
+  const ai = getAiTriageConfig();
   try {
     await prisma.$queryRaw`SELECT 1`;
     const [facilityCount, referralCount] = await Promise.all([
@@ -14,7 +16,8 @@ export async function GET() {
     return NextResponse.json({
       ok: true,
       dbConnected: true,
-      extractionMode: 'rules',
+      extractionMode: ai.configured ? `${ai.provider}:${ai.model}` : 'fallback',
+      aiTriageConfigured: ai.configured,
       facilityCount,
       referralCount,
     });
@@ -24,7 +27,8 @@ export async function GET() {
       {
         ok: false,
         dbConnected: false,
-        extractionMode: 'rules',
+        extractionMode: ai.configured ? `${ai.provider}:${ai.model}` : 'fallback',
+        aiTriageConfigured: ai.configured,
         error: `PostgreSQL unavailable: ${message}`,
       },
       { status: 503 }

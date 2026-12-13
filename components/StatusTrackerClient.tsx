@@ -34,7 +34,12 @@ import {
 import { Input } from '@/components/ui/input';
 import { Separator } from '@/components/ui/separator';
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs';
-import { fetchAlternativeHospitals, fetchReferralById, rerouteReferral } from '@/lib/api';
+import {
+  fetchAlternativeHospitals,
+  fetchReferralById,
+  manageReferralAccess,
+  rerouteReferral,
+} from '@/lib/api';
 import { buildEnglishFamilyMessage } from '@/lib/i18n';
 import { speakText } from '@/lib/speech';
 import { FacilityDTO, FacilityMatch, ReferralDTO, ReferralStatus } from '@/lib/types';
@@ -86,7 +91,7 @@ export function StatusTrackerClient({
       : (initialReferral.language as 'hi' | 'en' | 'kn' | 'ta' | 'te') || 'hi'
   );
   const [copiedMsg, setCopiedMsg] = useState(false);
-  const [copiedLink, setCopiedLink] = useState(false);
+  const [accessBusy, setAccessBusy] = useState(false);
   const [spokenBanner, setSpokenBanner] = useState<string | null>(null);
   const [alternatives, setAlternatives] = useState<FacilityMatch[]>([]);
   const [loadingAlternatives, setLoadingAlternatives] = useState(false);
@@ -179,16 +184,24 @@ export function StatusTrackerClient({
     }
   };
 
-  const handleCopy = async (text: string, which: 'msg' | 'link') => {
+  const handleManageAccess = async (action: 'revoke' | 'rotate') => {
+    setAccessBusy(true);
+    setError(null);
+    try {
+      const { referral: updated } = await manageReferralAccess(referral.id, action);
+      setReferral(updated);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Unable to update referral access.');
+    } finally {
+      setAccessBusy(false);
+    }
+  };
+
+  const handleCopy = async (text: string) => {
     try {
       await navigator.clipboard.writeText(text);
-      if (which === 'msg') {
-        setCopiedMsg(true);
-        setTimeout(() => setCopiedMsg(false), 2500);
-      } else {
-        setCopiedLink(true);
-        setTimeout(() => setCopiedLink(false), 2500);
-      }
+      setCopiedMsg(true);
+      setTimeout(() => setCopiedMsg(false), 2500);
     } catch {
       // ignore
     }
@@ -525,29 +538,53 @@ export function StatusTrackerClient({
           )}
           <Card>
             <CardHeader className="pb-3">
-              <CardTitle className="text-base">Casualty Officer Pre-Alert Link</CardTitle>
+              <CardTitle className="text-base">Receiving Hospital Delivery &amp; Privacy</CardTitle>
               <CardDescription>
-                Zero-login SBAR link for the receiving casualty doctor. Opening this link marks the
-                referral as seen.
+                Delivered directly to the receiving hospital’s authorized inbox. For strict role
+                separation, the casualty console is only accessible to the receiving hospital’s
+                clinical team.
               </CardDescription>
             </CardHeader>
             <CardContent className="space-y-3">
-              <Input readOnly value={receiverUrl} className="font-mono text-xs" />
-              <div className="flex flex-wrap gap-2">
-                <Button asChild className="flex-1">
-                  <Link href={receiverUrl}>
-                    <span>Open Casualty Console</span>
-                    <ExternalLink className="h-4 w-4" />
-                  </Link>
-                </Button>
-                <Button
-                  type="button"
-                  variant="outline"
-                  onClick={() => handleCopy(receiverUrl, 'link')}
-                >
-                  {copiedLink ? <Check className="h-4 w-4 text-emerald-600" /> : <Copy className="h-4 w-4" />}
-                  <span>{copiedLink ? 'Copied' : 'Copy URL'}</span>
-                </Button>
+              <div className="flex flex-wrap items-center gap-2 text-xs">
+                {referral.accessRevokedAt ? (
+                  <Badge variant="critical">Receiving Access Revoked</Badge>
+                ) : (
+                  <Badge variant="success">Active in Receiving Hospital Inbox</Badge>
+                )}
+                <Badge variant="outline">
+                  Audit: Viewed {referral.accessCount ?? 0} time{(referral.accessCount ?? 0) === 1 ? '' : 's'}
+                </Badge>
+              </div>
+              <p className="text-xs text-slate-600">
+                Destination:{' '}
+                <strong className="text-slate-900">
+                  {chosenFacility?.name || referral.chosenFacilityName || 'Assigned Hospital'}
+                </strong>
+              </p>
+              <div className="flex flex-wrap gap-2 pt-1">
+                {referral.accessRevokedAt ? (
+                  <Button
+                    type="button"
+                    variant="secondary"
+                    size="sm"
+                    disabled={accessBusy}
+                    onClick={() => handleManageAccess('rotate')}
+                  >
+                    <RefreshCw className={cn('h-3.5 w-3.5', accessBusy && 'animate-spin')} />
+                    <span>Restore Hospital Access</span>
+                  </Button>
+                ) : (
+                  <Button
+                    type="button"
+                    variant="destructive"
+                    size="sm"
+                    disabled={accessBusy}
+                    onClick={() => handleManageAccess('revoke')}
+                  >
+                    <span>Revoke Hospital Access</span>
+                  </Button>
+                )}
               </div>
             </CardContent>
           </Card>
@@ -600,7 +637,7 @@ export function StatusTrackerClient({
                   type="button"
                   variant="outline"
                   size="sm"
-                  onClick={() => handleCopy(activeFamilyMessage, 'msg')}
+                  onClick={() => handleCopy(activeFamilyMessage)}
                 >
                   {copiedMsg ? <Check className="h-4 w-4 text-emerald-600" /> : <Copy className="h-4 w-4" />}
                   <span>{copiedMsg ? 'Copied' : 'Copy Text'}</span>

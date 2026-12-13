@@ -1,5 +1,11 @@
 import { ReferralStatus } from '@prisma/client';
 import { NextRequest, NextResponse } from 'next/server';
+import { getServerSession } from '@/lib/auth';
+import {
+  extractTokenFromRequest,
+  PHI_SECURITY_HEADERS,
+  verifyReferralAccessToken,
+} from '@/lib/privacy';
 import { prisma } from '@/lib/prisma';
 import { serializeReferral } from '@/lib/serializers';
 import { isCurrentAttemptAuthorized } from '@/lib/transfer-attempt';
@@ -18,8 +24,25 @@ export async function POST(
       return NextResponse.json({ error: `Referral not found: ${id}` }, { status: 404 });
     }
     const body = (await req.json()) as { action?: unknown; note?: unknown; staffName?: unknown; attemptId?: unknown; receiverToken?: unknown };
-    if (!isCurrentAttemptAuthorized(existing.transferAttempts, body.attemptId, body.receiverToken)) {
-      return NextResponse.json({ error: 'This receiving link belongs to an earlier transfer attempt.' }, { status: 409 });
+    const user = await getServerSession();
+    const hmacCheck = verifyReferralAccessToken({
+      referralId: existing.id,
+      nonce: existing.accessTokenNonce,
+      token: extractTokenFromRequest(req),
+      expiresAt: existing.accessTokenExpiresAt,
+      revokedAt: existing.accessRevokedAt,
+    });
+    const attemptOk =
+      Boolean(body.attemptId && body.receiverToken) &&
+      isCurrentAttemptAuthorized(existing.transferAttempts, body.attemptId, body.receiverToken);
+    const roleOk =
+      user?.role === 'RECEIVER' &&
+      Boolean(user.facilityId && user.facilityId === existing.chosenFacilityId);
+    if (!attemptOk && !hmacCheck.valid && !roleOk) {
+      return NextResponse.json(
+        { error: 'Unauthorized casualty action or superseded transfer attempt.' },
+        { status: 403, headers: PHI_SECURITY_HEADERS }
+      );
     }
     const actionMap: Record<string, { status: ReferralStatus; label: string }> = {
       acknowledge: { status: 'acknowledged', label: 'Acknowledged by receiving hospital' },

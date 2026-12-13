@@ -1,6 +1,8 @@
 import crypto from 'node:crypto';
 import { NextRequest, NextResponse } from 'next/server';
+import { canUserAccessReferral, getServerSession } from '@/lib/auth';
 import { matchFacilities } from '@/lib/match';
+import { computeDefaultExpiry, generateTokenNonce } from '@/lib/privacy';
 import { prisma } from '@/lib/prisma';
 import { serializeFacility, serializeReferral } from '@/lib/serializers';
 import { matchFacilitiesWithFallback } from '@/lib/spatial-match';
@@ -9,6 +11,14 @@ export const dynamic = 'force-dynamic';
 
 export async function POST(req: NextRequest, context: { params: Promise<{ id: string }> }) {
   try {
+    const session = await getServerSession();
+    if (!session) {
+      return NextResponse.json({ error: 'Authentication required.' }, { status: 401 });
+    }
+    if (session.role !== 'REFERRER' && session.role !== 'ADMIN') {
+      return NextResponse.json({ error: 'Only referring clinicians or administrators can reroute referrals.' }, { status: 403 });
+    }
+
     const { id } = await context.params;
     const body = (await req.json()) as { facilityId?: unknown };
     if (typeof body.facilityId !== 'string' || !body.facilityId.trim()) {
@@ -19,6 +29,9 @@ export async function POST(req: NextRequest, context: { params: Promise<{ id: st
       include: { transferAttempts: true },
     });
     if (!referral) return NextResponse.json({ error: 'Referral not found.' }, { status: 404 });
+    if (!canUserAccessReferral(session, referral)) {
+      return NextResponse.json({ error: 'Access denied for this referral.' }, { status: 403 });
+    }
     if (referral.status !== 'declined') {
       return NextResponse.json({ error: 'This referral is not awaiting rerouting.' }, { status: 409 });
     }
@@ -72,11 +85,16 @@ export async function POST(req: NextRequest, context: { params: Promise<{ id: st
       const attempt = await tx.transferAttempt.create({
         data: { referralId: id, facilityId: currentFacility.id, sequence: currentSequence, status: 'sent', receiverToken },
       });
+      const accessTokenNonce = generateTokenNonce();
+      const accessTokenExpiresAt = computeDefaultExpiry();
       await tx.referral.update({
         where: { id },
         data: {
           chosenFacilityId: currentFacility.id,
           status: 'sent',
+          accessTokenNonce,
+          accessTokenExpiresAt,
+          accessRevokedAt: null,
           timeline: {
             create: [
               { event: `Reroute attempt ${currentSequence} dispatched to ${currentFacility.name}`, status: 'sent', note: `Previous declined destinations excluded: ${current.transferAttempts.map((item) => item.facilityId).join(', ')}` },
@@ -91,7 +109,10 @@ export async function POST(req: NextRequest, context: { params: Promise<{ id: st
       where: { id },
       include: { timeline: true, referrerFacility: true, chosenFacility: true, transferAttempts: true },
     });
-    return NextResponse.json({ referral: serializeReferral(row), receiverUrl: `/r/${id}?attempt=${updated.attempt.id}&token=${encodeURIComponent(receiverToken)}` });
+    return NextResponse.json({
+      referral: serializeReferral(row, { maskPii: session.role === 'ADMIN' }),
+      receiverUrl: session.role === 'ADMIN' ? `/r/${id}?attempt=${updated.attempt.id}&token=${encodeURIComponent(receiverToken)}` : undefined,
+    });
   } catch (err) {
     const msg = err instanceof Error ? err.message : 'Unable to reroute referral.';
     return NextResponse.json({ error: msg.replace(/^CONFLICT:\s*/, '') }, { status: msg.startsWith('CONFLICT:') ? 409 : 500 });

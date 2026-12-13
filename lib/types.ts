@@ -161,6 +161,12 @@ export interface ReferralDTO {
     status: ReferralStatus;
     receiverToken?: string;
   } | null;
+  accessToken?: string | null;
+  accessTokenExpiresAt?: string | null;
+  accessRevokedAt?: string | null;
+  accessCount?: number;
+  lastAccessedAt?: string | null;
+  piiMasked?: boolean;
 }
 
 export interface DashboardStats {

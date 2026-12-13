@@ -37,11 +37,19 @@ import { Label } from '@/components/ui/label';
 import { Separator } from '@/components/ui/separator';
 import { Textarea } from '@/components/ui/textarea';
 import { Waveform } from '@/components/Waveform';
-import { fetchReferralById, respondToReferral, submitReferralOutcome } from '@/lib/api';
+import {
+  fetchReferralById,
+  fetchSttStatus,
+  respondToReferral,
+  submitReferralOutcome,
+  transcribeAudioClip,
+} from '@/lib/api';
 import { formatServiceName } from '@/lib/i18n';
 import {
+  AudioRecorderHandle,
   isSpeechRecognitionSupported,
   SpeechSessionHandle,
+  startAudioClipRecorder,
   startSpeechSession,
 } from '@/lib/speech';
 import { FacilityDTO, ReferralDTO } from '@/lib/types';
@@ -71,7 +79,11 @@ export function ReceiverViewClient({
   const [clockNow, setClockNow] = useState(() => Date.now());
   const [linkExpired, setLinkExpired] = useState(false);
   const [soundEnabled, setSoundEnabled] = useState(false);
+  const [transcribingOutcome, setTranscribingOutcome] = useState(false);
+  const [sttConfigured, setSttConfigured] = useState(false);
   const speechRef = useRef<SpeechSessionHandle | null>(null);
+  const outcomeRecorderRef = useRef<AudioRecorderHandle | null>(null);
+  const outcomePrefixRef = useRef('');
 
   useEffect(() => {
     if (!receiverAttempt) return;
@@ -113,8 +125,12 @@ export function ReceiverViewClient({
   }, []);
 
   useEffect(() => {
+    fetchSttStatus()
+      .then((s) => setSttConfigured(s.configured))
+      .catch(() => {});
     return () => {
       speechRef.current?.stop();
+      outcomeRecorderRef.current?.stop();
     };
   }, []);
 
@@ -141,35 +157,82 @@ export function ReceiverViewClient({
 
   const handleToggleOutcomeVoice = async () => {
     if (listeningOutcome) {
-      await speechRef.current?.stop();
-      speechRef.current = null;
       setListeningOutcome(false);
+      if (speechRef.current) {
+        try {
+          await speechRef.current.stop();
+        } catch {
+          // ignore
+        }
+        speechRef.current = null;
+      }
+      let recordedBlob: Blob | null = null;
+      if (outcomeRecorderRef.current) {
+        recordedBlob = await outcomeRecorderRef.current.stop();
+        outcomeRecorderRef.current = null;
+      }
+      if (sttConfigured && recordedBlob && recordedBlob.size > 0) {
+        setTranscribingOutcome(true);
+        setError(null);
+        try {
+          const res = await transcribeAudioClip(recordedBlob, 'en', 'outcome');
+          if (res.transcript.trim()) {
+            const combined = [outcomePrefixRef.current, res.transcript.trim()]
+              .filter(Boolean)
+              .join(' ')
+              .trim();
+            setOutcomeText(combined);
+          }
+        } catch (err) {
+          setError(err instanceof Error ? err.message : 'Whisper transcription failed.');
+        } finally {
+          setTranscribingOutcome(false);
+        }
+      }
       return;
     }
 
-    if (!isSpeechRecognitionSupported()) {
+    const browserSupported = isSpeechRecognitionSupported();
+    if (!sttConfigured && !browserSupported) {
       setError('Web Speech API is unavailable in this browser. Enter outcome summary below.');
       return;
     }
 
     const prefix = outcomeText.trim();
-    setListeningOutcome(true);
+    outcomePrefixRef.current = prefix;
     setError(null);
 
-    const handle = startSpeechSession({
-      language: 'en',
-      onResult: ({ fullText }) => {
-        const combined = [prefix, fullText].filter(Boolean).join(' ').trim();
-        setOutcomeText(combined);
-      },
-      onError: (_c, msg) => {
-        setListeningOutcome(false);
-        setError(msg);
-      },
-      onEnd: () => setListeningOutcome(false),
-    });
+    if (sttConfigured) {
+      const rec = await startAudioClipRecorder(() => {});
+      outcomeRecorderRef.current = rec;
+    }
 
-    if (handle) speechRef.current = handle;
+    if (browserSupported) {
+      const handle = startSpeechSession({
+        language: 'en',
+        autoRestart: true,
+        onResult: ({ fullText }) => {
+          const combined = [prefix, fullText].filter(Boolean).join(' ').trim();
+          setOutcomeText(combined);
+        },
+        onError: (_c, msg) => {
+          if (!sttConfigured) {
+            setListeningOutcome(false);
+            setError(msg);
+          }
+        },
+        onEnd: () => {
+          if (!sttConfigured) setListeningOutcome(false);
+        },
+      });
+      if (handle) speechRef.current = handle;
+    }
+
+    if (outcomeRecorderRef.current || speechRef.current) {
+      setListeningOutcome(true);
+    } else {
+      setError('Microphone permission was denied or no microphone was detected.');
+    }
   };
 
   const handleSaveOutcome = async () => {
@@ -616,11 +679,19 @@ export function ReceiverViewClient({
               type="button"
               variant={listeningOutcome ? 'destructive' : 'secondary'}
               className="w-full"
-              disabled={!canRecordOutcome}
+              disabled={!canRecordOutcome || transcribingOutcome}
               onClick={handleToggleOutcomeVoice}
             >
               <Waveform active={listeningOutcome} />
-              <span>{listeningOutcome ? 'Stop Voice Dictation' : 'Dictate Outcome by Voice'}</span>
+              <span>
+                {transcribingOutcome
+                  ? 'Transcribing with Whisper Large v3...'
+                  : listeningOutcome
+                    ? 'Stop Voice Dictation'
+                    : sttConfigured
+                      ? 'Dictate Outcome (Whisper AI)'
+                      : 'Dictate Outcome by Voice'}
+              </span>
             </Button>
 
             <div className="space-y-2">
