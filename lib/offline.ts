@@ -14,6 +14,9 @@ export interface OfflinePendingReferral {
   noteSeconds: number;
   audioBase64?: string | null;
   audioMimeType?: string | null;
+  urgencyConfirmed?: boolean;
+  clinicalReviewConfirmed?: boolean;
+  incompleteOverrideReason?: string | null;
 }
 
 const QUEUE_KEY = 'refervoice_offline_queue_v1';

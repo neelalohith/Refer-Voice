@@ -59,9 +59,7 @@ function parseGovCoordinates(rec: Record<string, unknown>): {
     }
   }
 
-  const loc = cleanGovText(
-    rec._location_coordinates || rec.location_coordinates || rec.geocode || rec.coordinates
-  );
+  const loc = cleanGovText(rec.location_coordinates || rec.geocode || rec.coordinates);
   const m = loc.match(/(-?\d{1,2}\.\d+)\s*,\s*(-?\d{1,3}\.\d+)/);
   if (m) {
     const lat = Number.parseFloat(m[1]);
@@ -79,12 +77,8 @@ function parseGovServices(rec: Record<string, unknown>): string[] {
     rec.specialties,
     rec.specialities,
     rec.facilities,
-    rec.miscellaneous_facilities,
-    rec._emergency_services,
     rec.emergency_services,
-    rec._hospital_care_type,
     rec.hospital_care_type,
-    rec._discipline_systems_of_medicine,
     rec.discipline_systems_of_medicine,
   ]
     .map((v) => cleanGovText(v))
@@ -101,10 +95,10 @@ function parseGovServices(rec: Record<string, unknown>): string[] {
   if (/\b(?:c-?section|caesarean|cesarean|operation\s*theatre)\b/.test(combined)) {
     services.add('emergency_csection');
   }
-  if (/\b(?:blood\s*bank|transfusion)\b/.test(combined) || cleanGovText(rec._bloodbank_phone_no)) {
+  if (/\b(?:blood\s*bank|transfusion)\b/.test(combined)) {
     services.add('blood_bank');
   }
-  if (/\b(?:nicu|neonatology|neonatal|pediatric\s+surgery)\b/.test(combined)) {
+  if (/\b(?:nicu|neonatology|neonatal)\b/.test(combined)) {
     services.add('nicu');
   }
   if (/\b(?:icu|intensive\s*care|critical\s*care)\b/.test(combined)) {
@@ -135,25 +129,22 @@ export function parseGovHospitalRecords(
       cleanGovText(rec.emergency_num) ||
       cleanGovText(rec.telephone) ||
       cleanGovText(rec.mobile_number) ||
-      cleanGovText(rec._ambulance_phone_no) ||
-      cleanGovText(rec.helpline) ||
-      cleanGovText(rec._nodal_person_tele) ||
       cleanGovText(rec.phone) ||
       cleanGovText(rec.contact_number);
 
     const rawBeds = cleanGovText(
-      rec._total_num_beds || rec.total_num_beds || rec.beds || rec.bed_count || rec.no_of_beds
+      rec.total_num_beds || rec.beds || rec.bed_count || rec.no_of_beds
     );
     const parsedBeds = Number.parseInt(rawBeds, 10);
     const beds =
       Number.isFinite(parsedBeds) && parsedBeds > 0 && parsedBeds <= 10_000 ? parsedBeds : 0;
 
     const address = [
-      cleanGovText(rec._address_original_first_line || rec.address_original_first_line || rec.address),
-      cleanGovText(rec._location || rec.location),
+      cleanGovText(rec.address_original_first_line || rec.address),
+      cleanGovText(rec.location),
       cleanGovText(rec.district),
       cleanGovText(rec.state),
-      cleanGovText(rec._pincode || rec.pincode),
+      cleanGovText(rec.pincode),
     ]
       .filter(Boolean)
       .join(', ');
@@ -330,24 +321,21 @@ export async function fetchGovDirectoryRecords({
   districtHint,
   stateHint,
   limit = 500,
-  maxRecords = 2000,
 }: {
   districtHint?: string | null;
   stateHint?: string | null;
   limit?: number;
-  maxRecords?: number;
 }): Promise<GovHospitalRecord[]> {
   const cfg = getDataGovConfig();
   if (!cfg.configured || !cfg.apiKey || !cfg.resourceId) {
     return [];
   }
 
-  const buildUrl = (withDistrict: boolean, offset: number) => {
+  const buildUrl = (withDistrict: boolean) => {
     const params = new URLSearchParams({
       'api-key': cfg.apiKey as string,
       format: 'json',
       limit: String(limit),
-      offset: String(offset),
     });
     if (stateHint?.trim()) params.set('filters[state]', stateHint.trim());
     if (withDistrict && districtHint?.trim()) {
@@ -358,27 +346,16 @@ export async function fetchGovDirectoryRecords({
     )}?${params.toString()}`;
   };
 
-  const fetchAllPages = async (withDistrict: boolean) => {
-    const all: Array<Record<string, unknown>> = [];
-    for (let offset = 0; offset < maxRecords; offset += limit) {
-      const json = (await httpsGetJson(buildUrl(withDistrict, offset))) as {
-        records?: Array<Record<string, unknown>>;
-        total?: number;
-      };
-      const page = Array.isArray(json.records) ? json.records : [];
-      all.push(...page);
-      if (page.length < limit || (typeof json.total === 'number' && all.length >= json.total)) {
-        break;
-      }
-    }
-    return all;
+  const readRecords = async (url: string) => {
+    const json = (await httpsGetJson(url)) as { records?: Array<Record<string, unknown>> };
+    return Array.isArray(json.records) ? json.records : [];
   };
 
   // District names in OSM and the government directory often differ ("Bengaluru Urban" vs "Bangalore"),
   // so retry with the state filter alone when the district-filtered query returns nothing.
-  let records = await fetchAllPages(true);
+  let records = await readRecords(buildUrl(true));
   if (records.length === 0 && districtHint) {
-    records = await fetchAllPages(false);
+    records = await readRecords(buildUrl(false));
   }
   return parseGovHospitalRecords(records);
 }

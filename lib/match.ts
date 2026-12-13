@@ -16,14 +16,30 @@ export function toRadians(deg: number): number {
 export function haversineKm(lat1: number, lon1: number, lat2: number, lon2: number): number {
   const dLat = toRadians(lat2 - lat1);
   const dLon = toRadians(lon2 - lon1);
+  const sinLat = Math.sin(dLat / 2);
+  const sinLon = Math.sin(dLon / 2);
   const a =
-    Math.sin(dLat / 2) * Math.sin(dLat / 2) +
+    sinLat * sinLat +
     Math.cos(toRadians(lat1)) *
       Math.cos(toRadians(lat2)) *
-      Math.sin(dLon / 2) *
-      Math.sin(dLon / 2);
+      sinLon *
+      sinLon;
   const c = 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
   return EARTH_RADIUS_KM * c;
+}
+
+function distanceFromOrigin(lat1: number, lon1: number): (lat2: number, lon2: number) => number {
+  const latitude1 = toRadians(lat1);
+  const longitude1 = toRadians(lon1);
+  const cosineLatitude1 = Math.cos(latitude1);
+  return (lat2, lon2) => {
+    const dLat = toRadians(lat2) - latitude1;
+    const dLon = toRadians(lon2) - longitude1;
+    const sinLat = Math.sin(dLat / 2);
+    const sinLon = Math.sin(dLon / 2);
+    const a = Math.min(1, sinLat * sinLat + cosineLatitude1 * Math.cos(toRadians(lat2)) * sinLon * sinLon);
+    return EARTH_RADIUS_KM * 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
+  };
 }
 
 export function formatUpdatedAgo(updatedAt: string, nowMs = Date.now()): string {
@@ -83,6 +99,10 @@ export function matchFacilities({
   fromLat = null,
   fromLon = null,
   nowMs = Date.now(),
+  excludedFacilityIds = [],
+  requireVerifiedAvailableCapacity = false,
+  requireVerifiedCapabilities = false,
+  distanceByFacilityId,
 }: {
   facilities: FacilityDTO[];
   serviceNeeded?: string[];
@@ -91,11 +111,16 @@ export function matchFacilities({
   fromLat?: number | null;
   fromLon?: number | null;
   nowMs?: number;
+  excludedFacilityIds?: string[];
+  requireVerifiedAvailableCapacity?: boolean;
+  requireVerifiedCapabilities?: boolean;
+  distanceByFacilityId?: ReadonlyMap<string, number>;
 }): MatchResponse {
   const requiredServices = Array.isArray(serviceNeeded)
     ? [...new Set(serviceNeeded.map((s) => String(s).trim()).filter(Boolean))]
     : [];
   const normalizedScheme = normalizeScheme(scheme);
+  const excludedIds = new Set(excludedFacilityIds);
 
   const originFacility =
     (fromFacilityId && facilities.find((f) => f.id === fromFacilityId)) || null;
@@ -110,21 +135,32 @@ export function matchFacilities({
     originLonVal = originFacility.lon;
   }
 
-  if (originLatVal === null || originLonVal === null) {
-    const fallbackOrigin = facilities.find((f) => f.level === 'PHC') || facilities[0];
-    if (!fallbackOrigin) {
-      return { matches: [], fallback: null };
-    }
-    originLatVal = fallbackOrigin.lat;
-    originLonVal = fallbackOrigin.lon;
+  if (
+    originLatVal === null || originLonVal === null ||
+    originLatVal < -90 || originLatVal > 90 || originLonVal < -180 || originLonVal > 180
+  ) {
+    return { matches: [], fallback: null };
   }
 
   const receivingCandidates = facilities.filter(
-    (f) => f.id !== originFacility?.id && f.level !== 'PHC' && f.role !== 'referrer'
+    (f) =>
+      f.id !== originFacility?.id &&
+      f.level !== 'PHC' &&
+      f.role !== 'referrer' &&
+      !excludedIds.has(f.id) &&
+      Number.isFinite(f.lat) && f.lat >= -90 && f.lat <= 90 &&
+      Number.isFinite(f.lon) && f.lon >= -180 && f.lon <= 180 &&
+      (!requireVerifiedAvailableCapacity ||
+        (f.capacity === 'available' && f.capacityVerified === true)) &&
+      (!requireVerifiedCapabilities ||
+        (requiredServices.length > 0 && f.capabilitiesVerified === true &&
+          requiredServices.every((service) => (f.services || []).includes(service))))
   );
 
+  const measureDistance = distanceFromOrigin(originLatVal!, originLonVal!);
   const withDistance = receivingCandidates.map((facility) => {
-    const rawDistance = haversineKm(originLatVal!, originLonVal!, facility.lat, facility.lon);
+    const rawDistance = distanceByFacilityId?.get(facility.id) ??
+      measureDistance(facility.lat, facility.lon);
     return {
       facility,
       rawDistance,
@@ -145,7 +181,9 @@ export function matchFacilities({
   }
 
   const evaluated: EvaluatedCandidate[] = openCandidates.map((entry) => {
-    const facilityServices = new Set(entry.facility.services || []);
+    const facilityServices = new Set(
+      entry.facility.capabilitiesVerified === true ? entry.facility.services || [] : []
+    );
     const matchedServices = requiredServices.filter((svc) => facilityServices.has(svc));
     const unverifiedServices = requiredServices.filter((svc) => !facilityServices.has(svc));
     const facilitySchemes = (entry.facility.schemes || []).map(normalizeScheme);
@@ -217,8 +255,10 @@ export function matchFacilities({
   const top3: FacilityMatch[] = ranked.map(
     ({ facility, distanceKm, matchedServices, unverifiedServices, schemeMatched, tier }) => {
       const updatedAgo = formatUpdatedAgo(facility.updatedAt, nowMs);
-      const bedText = facility.beds > 0 ? `${facility.beds} beds` : 'beds unverified';
-      const capacityText = ` • Capacity: ${facility.capacity.toUpperCase()} (${bedText})`;
+      const bedText = facility.beds > 0 ? `${facility.beds} listed beds` : 'beds unverified';
+      const capacityText = facility.capacityVerified === true
+        ? ` • Capacity: ${facility.capacity.toUpperCase()} (staff verified; ${bedText})`
+        : ` • Capacity: UNKNOWN (not verified; ${bedText})`;
 
       let reason: string;
       if (tier === 'exact') {
@@ -252,6 +292,7 @@ export function matchFacilities({
         level: facility.level,
         distanceKm,
         capacity: facility.capacity,
+        capacityVerified: facility.capacityVerified === true,
         beds: facility.beds,
         services: facility.services,
         schemes: facility.schemes,
@@ -283,6 +324,15 @@ export function matchFacilities({
 
   // Fallback: nearest open District / Tertiary / General Hospital (never guess capabilities)
   const openHospitals = withDistance.filter(({ facility }) => facility.capacity !== 'unavailable');
+  if (requireVerifiedAvailableCapacity) {
+    return {
+      fromFacilityId: originFacility?.id ?? null,
+      originLat: originLatVal,
+      originLon: originLonVal,
+      matches: [],
+      fallback: null,
+    };
+  }
   const pool = openHospitals.length > 0 ? openHospitals : withDistance;
 
   const sortedFallback = [...pool].sort((a, b) => {

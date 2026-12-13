@@ -1,7 +1,6 @@
 import crypto from 'node:crypto';
 import { CapacityStatus, FacilityLevel, FacilityRole } from '@prisma/client';
 import { NextRequest, NextResponse } from 'next/server';
-import { getServerSession } from '@/lib/auth';
 import { VALID_CAPACITIES } from '@/lib/constants';
 import { prisma } from '@/lib/prisma';
 import { serializeFacility } from '@/lib/serializers';
@@ -14,7 +13,7 @@ const VALID_ROLES = new Set<FacilityRole>(['referrer', 'receiver']);
 export async function GET() {
   try {
     const rows = await prisma.facility.findMany({
-      orderBy: [{ role: 'asc' }, { name: 'asc' }, { id: 'asc' }],
+      orderBy: [{ role: 'asc' }, { name: 'asc' }],
     });
     const nowMs = Date.now();
     return NextResponse.json({
@@ -28,13 +27,6 @@ export async function GET() {
 
 export async function POST(req: NextRequest) {
   try {
-    const user = await getServerSession();
-    if (!user || user.role !== 'ADMIN') {
-      return NextResponse.json(
-        { error: 'District Admin role is required to register facilities.' },
-        { status: user ? 403 : 401 }
-      );
-    }
     const body = (await req.json()) as {
       name?: unknown;
       level?: unknown;
@@ -118,6 +110,7 @@ export async function POST(req: NextRequest) {
         address,
         source: 'manual',
         capabilitiesVerified: true,
+        capacityVerified: true,
       },
     });
 

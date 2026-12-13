@@ -1,11 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { canUserAccessReferral, getServerSession } from '@/lib/auth';
-import {
-  extractTokenFromRequest,
-  PHI_SECURITY_HEADERS,
-  verifyReferralAccessToken,
-} from '@/lib/privacy';
 import { prisma } from '@/lib/prisma';
+import { isCurrentAttemptAuthorized } from '@/lib/transfer-attempt';
 
 export const dynamic = 'force-dynamic';
 
@@ -16,26 +11,13 @@ export async function POST(
   context: { params: Promise<{ id: string }> }
 ) {
   try {
-    const user = await getServerSession();
-    if (!user) {
-      return NextResponse.json(
-        { error: 'Authentication required to upload referral audio.' },
-        { status: 401, headers: PHI_SECURITY_HEADERS }
-      );
-    }
     const { id } = await context.params;
     const existing = await prisma.referral.findUnique({
       where: { id },
-      select: { id: true, createdByUserId: true, referrerFacilityId: true, chosenFacilityId: true },
+      select: { id: true },
     });
     if (!existing) {
       return NextResponse.json({ error: `Referral not found: ${id}` }, { status: 404 });
-    }
-    if (!canUserAccessReferral(user, existing) || user.role === 'RECEIVER') {
-      return NextResponse.json(
-        { error: 'Forbidden: cannot upload audio to this referral.' },
-        { status: 403, headers: PHI_SECURITY_HEADERS }
-      );
     }
 
     const contentType = req.headers.get('content-type') || '';
@@ -97,49 +79,25 @@ export async function GET(
 ) {
   try {
     const { id } = await context.params;
+    const attemptId = req.nextUrl.searchParams.get('attempt');
+    const receiverToken = req.nextUrl.searchParams.get('token');
     const row = await prisma.referral.findUnique({
       where: { id },
-      select: {
-        id: true,
-        createdByUserId: true,
-        referrerFacilityId: true,
-        chosenFacilityId: true,
-        hasAudio: true,
-        audioMimeType: true,
-        audioData: true,
-        accessTokenNonce: true,
-        accessTokenExpiresAt: true,
-        accessRevokedAt: true,
+      include: {
+        transferAttempts: true,
       },
     });
 
     if (!row) {
-      return NextResponse.json(
-        { error: `Referral not found: ${id}` },
-        { status: 404, headers: PHI_SECURITY_HEADERS }
-      );
+      return NextResponse.json({ error: `Referral not found: ${id}` }, { status: 404 });
     }
-
-    const user = await getServerSession();
-    const check = verifyReferralAccessToken({
-      referralId: row.id,
-      nonce: row.accessTokenNonce,
-      token: extractTokenFromRequest(req),
-      expiresAt: row.accessTokenExpiresAt,
-      revokedAt: row.accessRevokedAt,
-    });
-    const authorized = check.valid || (user?.role !== 'ADMIN' && canUserAccessReferral(user, row));
-    if (!authorized) {
-      return NextResponse.json(
-        { error: `Unauthorized audio access (${check.reason || 'invalid'}).` },
-        { status: 403, headers: PHI_SECURITY_HEADERS }
-      );
+    if (!isCurrentAttemptAuthorized(row.transferAttempts, attemptId, receiverToken)) {
+      return NextResponse.json({ error: 'This recording link belongs to an earlier transfer attempt.' }, { status: 409 });
     }
-
     if (!row.hasAudio || !row.audioData) {
       return NextResponse.json(
         { error: 'No audio recorded for this referral.' },
-        { status: 404, headers: PHI_SECURITY_HEADERS }
+        { status: 404 }
       );
     }
 
@@ -147,7 +105,6 @@ export async function GET(
     return new NextResponse(buf, {
       status: 200,
       headers: {
-        ...PHI_SECURITY_HEADERS,
         'Content-Type': row.audioMimeType || 'audio/webm',
         'Content-Length': String(buf.byteLength),
         'Accept-Ranges': 'bytes',
@@ -155,6 +112,6 @@ export async function GET(
     });
   } catch (err) {
     const msg = err instanceof Error ? err.message : 'Unable to load audio.';
-    return NextResponse.json({ error: msg }, { status: 500, headers: PHI_SECURITY_HEADERS });
+    return NextResponse.json({ error: msg }, { status: 500 });
   }
 }

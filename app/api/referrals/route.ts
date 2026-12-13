@@ -1,13 +1,10 @@
 import crypto from 'node:crypto';
 import { UrgencyLevel } from '@prisma/client';
 import { NextRequest, NextResponse } from 'next/server';
-import { canUserAccessReferral, getServerSession } from '@/lib/auth';
 import { createEmptyFields, getMissingCritical, mergeFields } from '@/lib/extract';
-import { computeDefaultExpiry, generateTokenNonce, PHI_SECURITY_HEADERS } from '@/lib/privacy';
 import { prisma } from '@/lib/prisma';
 import { computeDashboardStats, serializeReferral } from '@/lib/serializers';
 import { LanguageCode, ReferralFields } from '@/lib/types';
-import { suggestUrgency } from '@/lib/urgency';
 
 export const dynamic = 'force-dynamic';
 
@@ -15,45 +12,18 @@ const VALID_LANGUAGES = new Set<LanguageCode>(['hi', 'hinglish', 'en', 'kn', 'ta
 const VALID_URGENCY = new Set<UrgencyLevel>(['RED', 'AMBER', 'GREEN']);
 
 function sanitizeFields(
-  inputFields: Partial<ReferralFields> | undefined,
-  transcript = ''
+  inputFields: Partial<ReferralFields> | undefined
 ): ReferralFields {
   const merged = mergeFields(createEmptyFields(), inputFields || {});
   if (merged.urgency && !VALID_URGENCY.has(merged.urgency)) {
-    merged.urgency = suggestUrgency(merged, transcript).level;
-  }
-  if (!merged.urgency) {
-    merged.urgency = suggestUrgency(merged, transcript).level;
+    merged.urgency = null;
   }
   return merged;
 }
 
 export async function GET() {
   try {
-    const user = await getServerSession();
-    if (!user) {
-      return NextResponse.json(
-        { error: 'Authentication required to view referrals.' },
-        { status: 401, headers: PHI_SECURITY_HEADERS }
-      );
-    }
-
-    const where =
-      user.role === 'ADMIN'
-        ? {}
-        : user.role === 'REFERRER'
-        ? {
-            OR: [
-              { createdByUserId: user.id },
-              ...(user.facilityId ? [{ referrerFacilityId: user.facilityId }] : []),
-            ],
-          }
-        : user.facilityId
-        ? { chosenFacilityId: user.facilityId, status: { not: 'draft' as const } }
-        : { id: '__none__' };
-
     const rows = await prisma.referral.findMany({
-      where,
       orderBy: { createdAt: 'desc' },
       include: {
         timeline: true,
@@ -61,35 +31,17 @@ export async function GET() {
         chosenFacility: true,
       },
     });
-    const referrals = rows.map((r) =>
-      serializeReferral(r, {
-        maskPii: user.role === 'ADMIN',
-        includeAccessToken: user.role === 'REFERRER' || user.role === 'RECEIVER',
-      })
-    );
+    const referrals = rows.map((row) => serializeReferral(row));
     const stats = computeDashboardStats(referrals);
-    return NextResponse.json({ referrals, stats }, { headers: PHI_SECURITY_HEADERS });
+    return NextResponse.json({ referrals, stats });
   } catch (err) {
     const msg = err instanceof Error ? err.message : 'Unable to load referrals.';
-    return NextResponse.json({ error: msg }, { status: 500, headers: PHI_SECURITY_HEADERS });
+    return NextResponse.json({ error: msg }, { status: 500 });
   }
 }
 
 export async function POST(req: NextRequest) {
   try {
-    const user = await getServerSession();
-    if (!user) {
-      return NextResponse.json(
-        { error: 'Sign in as a Referring Clinician to create referrals.' },
-        { status: 401, headers: PHI_SECURITY_HEADERS }
-      );
-    }
-    if (user.role !== 'REFERRER' && user.role !== 'ADMIN') {
-      return NextResponse.json(
-        { error: 'Only Referring Clinicians or District Admins can create referrals.' },
-        { status: 403, headers: PHI_SECURITY_HEADERS }
-      );
-    }
     const body = (await req.json()) as {
       id?: string;
       referrerFacilityId?: string | null;
@@ -158,8 +110,8 @@ export async function POST(req: NextRequest) {
 
     const lang: LanguageCode =
       body.language && VALID_LANGUAGES.has(body.language) ? body.language : 'hi';
-    const cleanFields = sanitizeFields(body.fields, body.transcript);
-    const missingCritical = getMissingCritical(cleanFields);
+    const cleanFields = sanitizeFields(body.fields);
+    const missingCritical = getMissingCritical(cleanFields, body.transcript);
     const noteSeconds =
       typeof body.noteSeconds === 'number' && body.noteSeconds >= 0
         ? Math.round(body.noteSeconds)
@@ -168,12 +120,6 @@ export async function POST(req: NextRequest) {
     if (body.id) {
       const existing = await prisma.referral.findUnique({ where: { id: body.id } });
       if (existing) {
-        if (!canUserAccessReferral(user, existing)) {
-          return NextResponse.json(
-            { error: 'You do not have permission to edit this referral.' },
-            { status: 403, headers: PHI_SECURITY_HEADERS }
-          );
-        }
         if (existing.status !== 'draft') {
           return NextResponse.json(
             {
@@ -221,18 +167,14 @@ export async function POST(req: NextRequest) {
           },
         });
 
-        return NextResponse.json(
-          { referral: serializeReferral(updated, { includeAccessToken: true }) },
-          { headers: PHI_SECURITY_HEADERS }
-        );
+        return NextResponse.json({ referral: serializeReferral(updated) });
       }
     }
 
-    const newId = body.id || `ref-${crypto.randomBytes(6).toString('hex')}`;
+    const newId = body.id || `ref-${crypto.randomBytes(4).toString('hex')}`;
     const created = await prisma.referral.create({
       data: {
         id: newId,
-        createdByUserId: user.id,
         referrerFacilityId,
         originLat,
         originLon,
@@ -261,8 +203,6 @@ export async function POST(req: NextRequest) {
         missingCritical,
         status: 'draft',
         noteSeconds,
-        accessTokenNonce: generateTokenNonce(),
-        accessTokenExpiresAt: computeDefaultExpiry(),
         timeline: {
           create: {
             event: 'Draft created',
@@ -277,10 +217,7 @@ export async function POST(req: NextRequest) {
       },
     });
 
-    return NextResponse.json(
-      { referral: serializeReferral(created, { includeAccessToken: true }) },
-      { status: 201, headers: PHI_SECURITY_HEADERS }
-    );
+    return NextResponse.json({ referral: serializeReferral(created) }, { status: 201 });
   } catch (err) {
     const msg = err instanceof Error ? err.message : 'Unable to save referral.';
     return NextResponse.json({ error: msg }, { status: 500 });

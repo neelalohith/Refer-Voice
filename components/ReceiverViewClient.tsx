@@ -17,9 +17,11 @@ import {
   Send,
   ShieldCheck,
   Stethoscope,
+  Volume2,
   XCircle,
 } from 'lucide-react';
 import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert';
+import { ClinicalAssessmentNotice } from '@/components/ClinicalAssessmentNotice';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import {
@@ -35,57 +37,88 @@ import { Label } from '@/components/ui/label';
 import { Separator } from '@/components/ui/separator';
 import { Textarea } from '@/components/ui/textarea';
 import { Waveform } from '@/components/Waveform';
-import {
-  fetchSttStatus,
-  respondToReferral,
-  submitReferralOutcome,
-  transcribeAudioClip,
-} from '@/lib/api';
+import { fetchReferralById, respondToReferral, submitReferralOutcome } from '@/lib/api';
 import { formatServiceName } from '@/lib/i18n';
 import {
-  AudioRecorderHandle,
   isSpeechRecognitionSupported,
   SpeechSessionHandle,
-  startAudioClipRecorder,
   startSpeechSession,
 } from '@/lib/speech';
 import { FacilityDTO, ReferralDTO } from '@/lib/types';
+import { elapsedSince, formatElapsed, getAcknowledgementTimeoutMs, isAwaitingReceiverAction } from '@/lib/referral-response';
 
 export function ReceiverViewClient({
   initialReferral,
   referrerFacility,
   chosenFacility,
-  accessToken,
+  receiverAttempt,
+  acknowledgementTimeoutMs = getAcknowledgementTimeoutMs(),
 }: {
   initialReferral: ReferralDTO;
   referrerFacility: FacilityDTO | null;
   chosenFacility: FacilityDTO | null;
-  accessToken?: string | null;
+  receiverAttempt: { id: string; token: string } | null;
+  acknowledgementTimeoutMs?: number;
 }) {
   const [referral, setReferral] = useState<ReferralDTO>(initialReferral);
   const [responseNote, setResponseNote] = useState('');
+  const [staffName, setStaffName] = useState('');
   const [outcomeText, setOutcomeText] = useState(initialReferral.outcomeText || '');
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [actionMsg, setActionMsg] = useState<string | null>(null);
   const [listeningOutcome, setListeningOutcome] = useState(false);
-  const [transcribingOutcome, setTranscribingOutcome] = useState(false);
-  const [sttConfigured, setSttConfigured] = useState(false);
+  const [clockNow, setClockNow] = useState(() => Date.now());
+  const [linkExpired, setLinkExpired] = useState(false);
+  const [soundEnabled, setSoundEnabled] = useState(false);
   const speechRef = useRef<SpeechSessionHandle | null>(null);
-  const outcomeRecorderRef = useRef<AudioRecorderHandle | null>(null);
-  const outcomePrefixRef = useRef('');
 
   useEffect(() => {
-    fetchSttStatus()
-      .then((s) => setSttConfigured(s.configured))
-      .catch(() => {});
+    if (!receiverAttempt) return;
+    let cancelled = false;
+    let pending = false;
+    const refresh = async () => {
+      if (pending || document.visibilityState === 'hidden') return;
+      pending = true;
+      try {
+        const response = await fetchReferralById(referral.id, 'receiver', receiverAttempt);
+        if (!cancelled) {
+          setReferral(response.referral);
+          setOutcomeText((current) => current || response.referral.outcomeText || '');
+          setLinkExpired(false);
+        }
+      } catch (err) {
+        const message = err instanceof Error ? err.message : 'Unable to refresh incoming referral.';
+        if (!cancelled && /earlier transfer attempt|receiving link/i.test(message)) setLinkExpired(true);
+        else if (!cancelled) setError(message);
+      } finally {
+        pending = false;
+      }
+    };
+    const timer = window.setInterval(refresh, 4_000);
+    const onVisible = () => { if (document.visibilityState === 'visible') void refresh(); };
+    document.addEventListener('visibilitychange', onVisible);
+    window.addEventListener('focus', refresh);
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+      document.removeEventListener('visibilitychange', onVisible);
+      window.removeEventListener('focus', refresh);
+    };
+  }, [referral.id, receiverAttempt]);
+
+  useEffect(() => {
+    const timer = window.setInterval(() => setClockNow(Date.now()), 1_000);
+    return () => window.clearInterval(timer);
+  }, []);
+
+  useEffect(() => {
     return () => {
       speechRef.current?.stop();
-      outcomeRecorderRef.current?.stop();
     };
   }, []);
 
-  const handleRespond = async (action: 'accept' | 'need_info' | 'declined') => {
+  const handleRespond = async (action: 'acknowledge' | 'accept' | 'need_info' | 'declined') => {
     setBusy(true);
     setActionMsg(null);
     setError(null);
@@ -94,7 +127,8 @@ export function ReceiverViewClient({
         referral.id,
         action,
         responseNote.trim() || undefined,
-        accessToken
+        receiverAttempt,
+        staffName.trim()
       );
       setReferral(updated);
       setActionMsg(`Casualty disposition recorded: ${updated.status.toUpperCase()}`);
@@ -107,82 +141,35 @@ export function ReceiverViewClient({
 
   const handleToggleOutcomeVoice = async () => {
     if (listeningOutcome) {
+      await speechRef.current?.stop();
+      speechRef.current = null;
       setListeningOutcome(false);
-      if (speechRef.current) {
-        try {
-          await speechRef.current.stop();
-        } catch {
-          // ignore
-        }
-        speechRef.current = null;
-      }
-      let recordedBlob: Blob | null = null;
-      if (outcomeRecorderRef.current) {
-        recordedBlob = await outcomeRecorderRef.current.stop();
-        outcomeRecorderRef.current = null;
-      }
-      if (sttConfigured && recordedBlob && recordedBlob.size > 0) {
-        setTranscribingOutcome(true);
-        setError(null);
-        try {
-          const res = await transcribeAudioClip(recordedBlob, 'en', 'outcome');
-          if (res.transcript.trim()) {
-            const combined = [outcomePrefixRef.current, res.transcript.trim()]
-              .filter(Boolean)
-              .join(' ')
-              .trim();
-            setOutcomeText(combined);
-          }
-        } catch (err) {
-          setError(err instanceof Error ? err.message : 'Whisper transcription failed.');
-        } finally {
-          setTranscribingOutcome(false);
-        }
-      }
       return;
     }
 
-    const browserSupported = isSpeechRecognitionSupported();
-    if (!sttConfigured && !browserSupported) {
+    if (!isSpeechRecognitionSupported()) {
       setError('Web Speech API is unavailable in this browser. Enter outcome summary below.');
       return;
     }
 
     const prefix = outcomeText.trim();
-    outcomePrefixRef.current = prefix;
+    setListeningOutcome(true);
     setError(null);
 
-    if (sttConfigured) {
-      const rec = await startAudioClipRecorder(() => {});
-      outcomeRecorderRef.current = rec;
-    }
+    const handle = startSpeechSession({
+      language: 'en',
+      onResult: ({ fullText }) => {
+        const combined = [prefix, fullText].filter(Boolean).join(' ').trim();
+        setOutcomeText(combined);
+      },
+      onError: (_c, msg) => {
+        setListeningOutcome(false);
+        setError(msg);
+      },
+      onEnd: () => setListeningOutcome(false),
+    });
 
-    if (browserSupported) {
-      const handle = startSpeechSession({
-        language: 'en',
-        autoRestart: true,
-        onResult: ({ fullText }) => {
-          const combined = [prefix, fullText].filter(Boolean).join(' ').trim();
-          setOutcomeText(combined);
-        },
-        onError: (_c, msg) => {
-          if (!sttConfigured) {
-            setListeningOutcome(false);
-            setError(msg);
-          }
-        },
-        onEnd: () => {
-          if (!sttConfigured) setListeningOutcome(false);
-        },
-      });
-      if (handle) speechRef.current = handle;
-    }
-
-    if (outcomeRecorderRef.current || speechRef.current) {
-      setListeningOutcome(true);
-    } else {
-      setError('Microphone permission was denied or no microphone was detected.');
-    }
+    if (handle) speechRef.current = handle;
   };
 
   const handleSaveOutcome = async () => {
@@ -191,11 +178,7 @@ export function ReceiverViewClient({
     setError(null);
     setActionMsg(null);
     try {
-      const { referral: updated } = await submitReferralOutcome(
-        referral.id,
-        outcomeText.trim(),
-        accessToken
-      );
+      const { referral: updated } = await submitReferralOutcome(referral.id, outcomeText.trim(), receiverAttempt);
       setReferral(updated);
       setActionMsg('Clinical outcome transmitted back to referring facility.');
     } catch (err) {
@@ -206,9 +189,42 @@ export function ReceiverViewClient({
   };
 
   const f = referral.fields;
-  const urgency = f?.urgency || 'GREEN';
+  const urgency = referral.missingCritical.length > 0 ? 'INCOMPLETE' : f?.urgency || 'INCOMPLETE';
   const urgencyVariant =
-    urgency === 'RED' ? 'critical' : urgency === 'AMBER' ? 'warning' : 'success';
+    urgency === 'RED' ? 'critical' : urgency === 'AMBER' || urgency === 'INCOMPLETE' ? 'warning' : 'success';
+  const canDisposition = !linkExpired && isAwaitingReceiverAction(referral.status);
+  const canRecordOutcome = !linkExpired && referral.status === 'accepted';
+  const dispatchAt = referral.timeline.filter((item) => item.status === 'sent').at(-1)?.at || referral.createdAt;
+  const elapsedMs = elapsedSince(dispatchAt, clockNow);
+  const acknowledgementOverdue = ['sent', 'seen'].includes(referral.status) && elapsedMs >= acknowledgementTimeoutMs;
+  const receiverStatusMessage = referral.status === 'acknowledged'
+    ? 'Staff acknowledged receipt; hospital disposition is pending.'
+    : referral.status === 'accepted'
+    ? 'The hospital accepted the referral.'
+    : referral.status === 'declined'
+    ? 'The hospital declined this referral. This link cannot reroute it.'
+    : referral.status === 'need_info'
+    ? 'The hospital requested more information from the referring clinician.'
+    : referral.status === 'outcome'
+    ? 'The referral outcome has been recorded.'
+    : referral.status === 'seen'
+    ? 'Viewed; awaiting explicit staff acknowledgement.'
+    : 'Dispatched; awaiting staff response.';
+
+  const playAlertTone = () => {
+    const AudioContextConstructor = window.AudioContext;
+    if (!AudioContextConstructor) return;
+    const context = new AudioContextConstructor();
+    const oscillator = context.createOscillator();
+    const gain = context.createGain();
+    oscillator.frequency.value = 880;
+    gain.gain.value = 0.06;
+    oscillator.connect(gain);
+    gain.connect(context.destination);
+    oscillator.start();
+    oscillator.stop(context.currentTime + 0.18);
+    oscillator.onended = () => { void context.close(); };
+  };
 
   return (
     <div className="mx-auto max-w-7xl space-y-6 px-4 py-8 sm:px-6 lg:px-8">
@@ -248,7 +264,7 @@ export function ReceiverViewClient({
             </p>
           </div>
 
-          <Button asChild variant="outline" size="sm">
+          <Button asChild variant="outline" size="sm" className="shrink-0 self-start lg:self-auto">
             <Link href={`/status/${referral.id}`}>
               <span>Referrer Status Tracker</span>
               <ArrowUpRight className="h-4 w-4" />
@@ -256,6 +272,35 @@ export function ReceiverViewClient({
           </Button>
         </CardContent>
       </Card>
+
+      <Alert variant={linkExpired ? 'destructive' : acknowledgementOverdue ? 'warning' : 'info'} aria-live="polite">
+        <Activity className="h-4 w-4" />
+        <AlertTitle>{linkExpired ? 'This receiving link has expired' : 'Incoming hospital pre-alert'}</AlertTitle>
+        <AlertDescription>
+          {linkExpired ? (
+            'This referral was routed to another hospital. This link cannot view or change the current transfer attempt.'
+          ) : (
+            <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+              <div>
+                <p>{referral.id} • {urgency} • {receiverStatusMessage}</p>
+                <p className="mt-1 text-xs">Dispatched {new Date(dispatchAt).toLocaleString()} • Elapsed {formatElapsed(elapsedMs)} • Operational acknowledgement target {formatElapsed(acknowledgementTimeoutMs)}{acknowledgementOverdue ? ' — overdue; notify the referrer and coordinate manually.' : ''}</p>
+              </div>
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                className="shrink-0 self-start sm:self-center"
+                onClick={() => { setSoundEnabled((enabled) => !enabled); if (!soundEnabled) playAlertTone(); }}
+              >
+                <Volume2 className="h-4 w-4" />
+                <span>{soundEnabled ? 'Alert sound enabled' : 'Enable alert sound'}</span>
+              </Button>
+            </div>
+          )}
+        </AlertDescription>
+      </Alert>
+
+      <ClinicalAssessmentNotice referral={referral} />
 
       {actionMsg && (
         <Alert variant="success">
@@ -459,9 +504,7 @@ export function ReceiverViewClient({
                 controls
                 preload="metadata"
                 className="w-full"
-                src={`/api/referrals/${encodeURIComponent(referral.id)}/audio${
-                  accessToken ? `?t=${encodeURIComponent(accessToken)}` : ''
-                }`}
+                src={`/api/referrals/${encodeURIComponent(referral.id)}/audio${receiverAttempt ? `?attempt=${encodeURIComponent(receiverAttempt.id)}&token=${encodeURIComponent(receiverAttempt.token)}` : ''}`}
               >
                 Your browser does not support audio playback.
               </audio>
@@ -490,41 +533,66 @@ export function ReceiverViewClient({
             </CardDescription>
           </CardHeader>
           <CardContent className="space-y-4 pt-5">
-            <div className="space-y-2">
-              <Label htmlFor="receiver-note">Preparation Note for Referring PHC (Optional)</Label>
-              <Input
-                id="receiver-note"
-                value={responseNote}
-                onChange={(e) => setResponseNote(e.target.value)}
-                placeholder="e.g., Labour OT alerted, send crossmatch blood sample..."
-              />
+            <div className="space-y-3">
+              <div className="space-y-1.5">
+                <Label htmlFor="receiver-staff">Receiving staff name (required to acknowledge)</Label>
+                <Input
+                  id="receiver-staff"
+                  value={staffName}
+                  onChange={(e) => setStaffName(e.target.value)}
+                  maxLength={100}
+                  placeholder="Name of staff receiving this pre-alert"
+                />
+              </div>
+              <div className="space-y-1.5">
+                <Label htmlFor="receiver-note">Preparation Note for Referring PHC (Optional)</Label>
+                <Input
+                  id="receiver-note"
+                  value={responseNote}
+                  onChange={(e) => setResponseNote(e.target.value)}
+                  placeholder="e.g., Labour OT alerted, send crossmatch blood sample..."
+                />
+              </div>
             </div>
-            <div className="grid gap-2.5 sm:grid-cols-3">
+            <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2 sm:auto-rows-fr">
+              <Button
+                type="button"
+                variant="outline"
+                className="h-full min-h-11 w-full justify-center whitespace-normal px-3.5 py-2.5 text-center text-sm leading-snug"
+                disabled={busy || !canDisposition || referral.status === 'acknowledged' || staffName.trim().length < 2}
+                onClick={() => handleRespond('acknowledge')}
+              >
+                <CheckCircle2 className="h-4 w-4 shrink-0" />
+                <span>{referral.status === 'acknowledged' ? 'Acknowledged' : 'Acknowledge Receipt'}</span>
+              </Button>
               <Button
                 type="button"
                 variant="success"
-                disabled={busy}
+                className="h-full min-h-11 w-full justify-center whitespace-normal px-3.5 py-2.5 text-center text-sm leading-snug"
+                disabled={busy || !canDisposition}
                 onClick={() => handleRespond('accept')}
               >
-                <CheckCircle2 className="h-4 w-4" />
+                <CheckCircle2 className="h-4 w-4 shrink-0" />
                 <span>Accept Patient</span>
               </Button>
               <Button
                 type="button"
                 variant="warning"
-                disabled={busy}
+                className="h-full min-h-11 w-full justify-center whitespace-normal px-3.5 py-2.5 text-center text-sm leading-snug"
+                disabled={busy || !canDisposition}
                 onClick={() => handleRespond('need_info')}
               >
-                <HelpCircle className="h-4 w-4" />
+                <HelpCircle className="h-4 w-4 shrink-0" />
                 <span>Need Info</span>
               </Button>
               <Button
                 type="button"
                 variant="destructive"
-                disabled={busy}
+                className="h-full min-h-11 w-full justify-center whitespace-normal px-3.5 py-2.5 text-center text-sm leading-snug"
+                disabled={busy || !canDisposition}
                 onClick={() => handleRespond('declined')}
               >
-                <XCircle className="h-4 w-4" />
+                <XCircle className="h-4 w-4 shrink-0" />
                 <span>Cannot Accept</span>
               </Button>
             </div>
@@ -548,17 +616,11 @@ export function ReceiverViewClient({
               type="button"
               variant={listeningOutcome ? 'destructive' : 'secondary'}
               className="w-full"
-              disabled={transcribingOutcome}
+              disabled={!canRecordOutcome}
               onClick={handleToggleOutcomeVoice}
             >
               <Waveform active={listeningOutcome} />
-              <span>
-                {transcribingOutcome
-                  ? 'Transcribing with Whisper Large v3...'
-                  : listeningOutcome
-                  ? 'Stop Voice Dictation'
-                  : 'Dictate Outcome by Voice'}
-              </span>
+              <span>{listeningOutcome ? 'Stop Voice Dictation' : 'Dictate Outcome by Voice'}</span>
             </Button>
 
             <div className="space-y-2">
@@ -568,6 +630,7 @@ export function ReceiverViewClient({
                 className="min-h-[96px]"
                 value={outcomeText}
                 onChange={(e) => setOutcomeText(e.target.value)}
+                disabled={!canRecordOutcome}
                 placeholder="e.g., Emergency LSCS completed safely, mother stable in HDU, neonate under observation in NICU."
               />
             </div>
@@ -577,7 +640,7 @@ export function ReceiverViewClient({
               type="button"
               variant="success"
               className="w-full"
-              disabled={busy || !outcomeText.trim()}
+              disabled={busy || !canRecordOutcome || !outcomeText.trim()}
               onClick={handleSaveOutcome}
             >
               <Send className="h-4 w-4" />

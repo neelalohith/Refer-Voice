@@ -4,16 +4,16 @@ RUN apk add --no-cache openssl
 COPY package.json package-lock.json ./
 RUN npm ci
 
-FROM deps AS migrator
-COPY prisma ./prisma
-COPY lib ./lib
-COPY tsconfig.json ./tsconfig.json
-RUN npx prisma generate
-
 FROM node:20-alpine AS builder
 WORKDIR /app
 RUN apk add --no-cache openssl
 ENV NEXT_TELEMETRY_DISABLED=1
+ARG NEXT_PUBLIC_GPS_TIMEOUT_MS=8000
+ARG NEXT_PUBLIC_GPS_CACHE_MAX_AGE_MS=900000
+ARG NEXT_PUBLIC_GPS_MAX_ACCURACY_METERS=1000
+ENV NEXT_PUBLIC_GPS_TIMEOUT_MS=${NEXT_PUBLIC_GPS_TIMEOUT_MS}
+ENV NEXT_PUBLIC_GPS_CACHE_MAX_AGE_MS=${NEXT_PUBLIC_GPS_CACHE_MAX_AGE_MS}
+ENV NEXT_PUBLIC_GPS_MAX_ACCURACY_METERS=${NEXT_PUBLIC_GPS_MAX_ACCURACY_METERS}
 COPY --from=deps /app/node_modules ./node_modules
 COPY . .
 RUN npx prisma generate

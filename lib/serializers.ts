@@ -1,6 +1,5 @@
 import type { Facility, Referral, ReferralTimeline } from '@prisma/client';
 import { formatUpdatedAgo } from './match';
-import { createReferralAccessToken, maskPatientName, maskPhoneNumber } from './privacy';
 import {
   DashboardStats,
   FacilityDTO,
@@ -8,6 +7,7 @@ import {
   ReferralDTO,
   ReferralStatus,
 } from './types';
+import { getMissingCritical } from './clinical-assessment';
 
 export function serializeFacility(facility: Facility, nowMs = Date.now()): FacilityDTO {
   const updatedAt = facility.updatedAt.toISOString();
@@ -28,6 +28,7 @@ export function serializeFacility(facility: Facility, nowMs = Date.now()): Facil
     osmId: facility.osmId,
     operator: facility.operator,
     capabilitiesVerified: facility.capabilitiesVerified,
+    capacityVerified: facility.capacityVerified,
     updatedAt,
     updatedAgo: formatUpdatedAgo(updatedAt, nowMs),
   };
@@ -37,25 +38,51 @@ export type ReferralWithRelations = Referral & {
   timeline: ReferralTimeline[];
   referrerFacility?: Facility | null;
   chosenFacility?: Facility | null;
+  transferAttempts?: Array<{
+    id: string;
+    sequence: number;
+    facilityId: string;
+    status: Referral['status'];
+    receiverToken: string;
+    createdAt: Date;
+  }>;
 };
 
-export function serializeReferral(
-  row: ReferralWithRelations,
-  options?: { maskPii?: boolean; includeAccessToken?: boolean }
-): ReferralDTO {
-  const maskPii = Boolean(options?.maskPii);
-  const includeAccessToken = Boolean(options?.includeAccessToken);
-
+export function serializeReferral(row: ReferralWithRelations, includeReceiverToken = false): ReferralDTO {
   const fallbackOrigin =
     row.originLabel ||
     (row.originLat != null && row.originLon != null
       ? `GPS (${row.originLat.toFixed(4)}, ${row.originLon.toFixed(4)})`
       : row.referrerFacilityId || 'Live Field Origin');
+  const urgencyConfirmed = row.timeline.some((item) =>
+    item.event.startsWith('Urgency confirmed by clinician:')
+  );
+  const clinicalReviewConfirmed = row.timeline.some((item) =>
+    item.event === 'Clinical observations reviewed by clinician'
+  );
 
-  const accessToken =
-    includeAccessToken && row.accessTokenNonce && !row.accessRevokedAt
-      ? createReferralAccessToken(row.id, row.accessTokenNonce)
-      : null;
+  const fields = {
+    patientName: row.patientName,
+    age: row.age,
+    sex: (row.sex as 'F' | 'M' | 'O' | null) ?? null,
+    gestationWeeks: row.gestationWeeks,
+    chiefComplaint: row.chiefComplaint,
+    onsetTime: row.onsetTime,
+    vitals: {
+      bpSys: row.bpSys,
+      bpDia: row.bpDia,
+      pulse: row.pulse,
+      spo2: row.spo2,
+      temp: row.temp,
+    },
+    treatmentGiven: row.treatmentGiven,
+    reason: row.reason,
+    serviceNeeded: row.serviceNeeded,
+    urgency: urgencyConfirmed && clinicalReviewConfirmed ? row.urgency : null,
+    scheme: row.scheme,
+    callback: row.callback,
+    transport: row.transport,
+  };
 
   return {
     id: row.id,
@@ -66,30 +93,11 @@ export function serializeReferral(
     originLon: row.originLon,
     originLabel: row.originLabel,
     language: row.language as LanguageCode,
-    transcript: maskPii ? '[Protected PHI — open authorized referral link]' : row.transcript,
-    fields: {
-      patientName: maskPii ? maskPatientName(row.patientName) : row.patientName,
-      age: row.age,
-      sex: (row.sex as 'F' | 'M' | 'O' | null) ?? null,
-      gestationWeeks: row.gestationWeeks,
-      chiefComplaint: row.chiefComplaint,
-      onsetTime: row.onsetTime,
-      vitals: {
-        bpSys: row.bpSys,
-        bpDia: row.bpDia,
-        pulse: row.pulse,
-        spo2: row.spo2,
-        temp: row.temp,
-      },
-      treatmentGiven: row.treatmentGiven,
-      reason: row.reason,
-      serviceNeeded: row.serviceNeeded,
-      urgency: row.urgency,
-      scheme: row.scheme,
-      callback: maskPii ? maskPhoneNumber(row.callback) : row.callback,
-      transport: row.transport,
-    },
-    missingCritical: row.missingCritical,
+    transcript: row.transcript,
+    fields,
+    missingCritical: getMissingCritical(fields, row.transcript),
+    urgencyConfirmed,
+    clinicalReviewConfirmed,
     chosenFacilityId: row.chosenFacilityId,
     chosenFacilityName: row.chosenFacility?.name ?? null,
     status: row.status,
@@ -106,12 +114,20 @@ export function serializeReferral(
     outcomeText: row.outcomeText,
     hasAudio: row.hasAudio,
     audioMimeType: row.audioMimeType,
-    accessToken,
-    accessTokenExpiresAt: row.accessTokenExpiresAt?.toISOString() ?? null,
-    accessRevokedAt: row.accessRevokedAt?.toISOString() ?? null,
-    accessCount: row.accessCount,
-    lastAccessedAt: row.lastAccessedAt?.toISOString() ?? null,
-    piiMasked: maskPii,
+    activeAttempt: row.transferAttempts?.length
+      ? (() => {
+          const attempt = [...row.transferAttempts].sort(
+            (a, b) => b.sequence - a.sequence
+          )[0];
+          return {
+            id: attempt.id,
+            sequence: attempt.sequence,
+            facilityId: attempt.facilityId,
+            status: attempt.status,
+            ...(includeReceiverToken ? { receiverToken: attempt.receiverToken } : {}),
+          };
+        })()
+      : null,
   };
 }
 
@@ -120,6 +136,7 @@ export function computeDashboardStats(referrals: ReferralDTO[]): DashboardStats 
     draft: 0,
     sent: 0,
     seen: 0,
+    acknowledged: 0,
     accepted: 0,
     need_info: 0,
     declined: 0,
@@ -150,8 +167,8 @@ export function computeDashboardStats(referrals: ReferralDTO[]): DashboardStats 
       noteSecondsCount += 1;
     }
 
-    const sentEntry = ref.timeline.find((t) => t.status === 'sent');
-    const acceptedEntry = ref.timeline.find((t) => t.status === 'accepted');
+    const sentEntry = ref.timeline.filter((t) => t.status === 'sent').at(-1);
+    const acceptedEntry = ref.timeline.filter((t) => t.status === 'accepted').at(-1);
     if (sentEntry && acceptedEntry) {
       const sentTs = Date.parse(sentEntry.at);
       const acceptedTs = Date.parse(acceptedEntry.at);

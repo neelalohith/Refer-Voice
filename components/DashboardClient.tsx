@@ -23,6 +23,8 @@ import {
 } from 'lucide-react';
 import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert';
 import { Badge } from '@/components/ui/badge';
+import { PaginationControls } from '@/components/PaginationControls';
+import { CRITICAL_FIELD_LABELS } from '@/lib/clinical-assessment';
 import { Button } from '@/components/ui/button';
 import {
   Card,
@@ -68,6 +70,7 @@ import {
 } from '@/lib/api';
 import { VALID_SCHEMES, VALID_SERVICES } from '@/lib/constants';
 import { formatServiceName } from '@/lib/i18n';
+import { clampPage, DEFAULT_PAGE_SIZE, paginateItems } from '@/lib/pagination';
 import {
   CapacityStatus,
   DashboardStats,
@@ -87,6 +90,7 @@ const STATUS_VARIANT: Record<
   draft: 'secondary',
   sent: 'info',
   seen: 'warning',
+  acknowledged: 'warning',
   accepted: 'success',
   need_info: 'warning',
   declined: 'critical',
@@ -120,11 +124,15 @@ export function DashboardClient({
   const [locatingGps, setLocatingGps] = useState(false);
   const [syncBanner, setSyncBanner] = useState<OsmSyncResponse | null>(null);
 
-  // Filters
+  // Filters & Pagination
   const [referralQuery, setReferralQuery] = useState('');
   const [statusFilter, setStatusFilter] = useState<string>('ALL');
+  const [referralPage, setReferralPage] = useState(1);
+  const [referralPageSize, setReferralPageSize] = useState<number>(DEFAULT_PAGE_SIZE);
   const [facilityQuery, setFacilityQuery] = useState('');
   const [levelFilter, setLevelFilter] = useState<string>('ALL');
+  const [facilityPage, setFacilityPage] = useState(1);
+  const [facilityPageSize, setFacilityPageSize] = useState<number>(DEFAULT_PAGE_SIZE);
 
   // Register Facility Dialog state (zero prefilled dummy coordinates or bed counts)
   const [dialogOpen, setDialogOpen] = useState(false);
@@ -358,6 +366,24 @@ export function DashboardClient({
       );
     });
   }, [facilities, facilityQuery, levelFilter]);
+
+  const paginatedReferrals = useMemo(
+    () => paginateItems(filteredReferrals, referralPage, referralPageSize),
+    [filteredReferrals, referralPage, referralPageSize]
+  );
+
+  const paginatedFacilities = useMemo(
+    () => paginateItems(filteredFacilities, facilityPage, facilityPageSize),
+    [filteredFacilities, facilityPage, facilityPageSize]
+  );
+
+  useEffect(() => {
+    setReferralPage((current) => clampPage(current, filteredReferrals.length, referralPageSize));
+  }, [filteredReferrals.length, referralPageSize]);
+
+  useEffect(() => {
+    setFacilityPage((current) => clampPage(current, filteredFacilities.length, facilityPageSize));
+  }, [filteredFacilities.length, facilityPageSize]);
 
   return (
     <div className="mx-auto max-w-7xl space-y-8 px-4 py-8 sm:px-6 lg:px-8">
@@ -689,8 +715,7 @@ export function DashboardClient({
           <DialogHeader>
             <DialogTitle>Verify &amp; Configure Facility Capabilities</DialogTitle>
             <DialogDescription>
-              {editingFac?.name} — Duty officers can confirm specialist obstetric services, schemes,
-              emergency phone, and real bed count for Haversine routing.
+              {editingFac?.name} — Duty officers can confirm specialist services, schemes, emergency phone, and capacity for hospital matching. Directory data alone does not confirm real-time availability.
             </DialogDescription>
           </DialogHeader>
 
@@ -963,7 +988,7 @@ export function DashboardClient({
         <TabsContent value="referrals">
           <Card>
             <CardHeader className="border-b border-slate-100 pb-4">
-              <div className="flex flex-col justify-between gap-4 sm:flex-row sm:items-center">
+              <div className="flex flex-col justify-between gap-4 lg:flex-row lg:items-center">
                 <div>
                   <CardTitle>Clinical Referrals Registry</CardTitle>
                   <CardDescription>
@@ -975,13 +1000,22 @@ export function DashboardClient({
                     <Search className="pointer-events-none absolute left-3 top-3.5 h-4 w-4 text-slate-400" />
                     <Input
                       value={referralQuery}
-                      onChange={(e) => setReferralQuery(e.target.value)}
+                      onChange={(e) => {
+                        setReferralQuery(e.target.value);
+                        setReferralPage(1);
+                      }}
                       placeholder="Search patient, ID, hospital..."
                       className="pl-9"
                     />
                   </div>
                   <div className="w-full sm:w-44">
-                    <Select value={statusFilter} onValueChange={setStatusFilter}>
+                    <Select
+                      value={statusFilter}
+                      onValueChange={(value) => {
+                        setStatusFilter(value);
+                        setReferralPage(1);
+                      }}
+                    >
                       <SelectTrigger aria-label="Filter by status">
                         <SelectValue placeholder="All Statuses" />
                       </SelectTrigger>
@@ -989,6 +1023,7 @@ export function DashboardClient({
                         <SelectItem value="ALL">All Statuses</SelectItem>
                         <SelectItem value="sent">Sent</SelectItem>
                         <SelectItem value="seen">Seen</SelectItem>
+                        <SelectItem value="acknowledged">Acknowledged</SelectItem>
                         <SelectItem value="accepted">Accepted</SelectItem>
                         <SelectItem value="need_info">Need Info</SelectItem>
                         <SelectItem value="declined">Declined</SelectItem>
@@ -1014,10 +1049,12 @@ export function DashboardClient({
                   </TableRow>
                 </TableHeader>
                 <TableBody>
-                  {filteredReferrals.map((r) => {
-                    const urg = r.fields?.urgency || 'GREEN';
+                  {paginatedReferrals.items.map((r) => {
+                    const urg = r.missingCritical.length > 0
+                      ? 'INCOMPLETE'
+                      : r.fields?.urgency || 'INCOMPLETE';
                     const urgVar =
-                      urg === 'RED' ? 'critical' : urg === 'AMBER' ? 'warning' : 'success';
+                      urg === 'RED' ? 'critical' : urg === 'AMBER' || urg === 'INCOMPLETE' ? 'warning' : 'success';
                     return (
                       <TableRow key={r.id}>
                         <TableCell>
@@ -1036,6 +1073,23 @@ export function DashboardClient({
                         </TableCell>
                         <TableCell>
                           <Badge variant={urgVar}>{urg}</Badge>
+                          {r.missingCritical.length > 0 && (
+                            <div className="mt-1 max-w-40 text-xs text-amber-800">
+                              Review: {r.missingCritical
+                                .map((field) => CRITICAL_FIELD_LABELS[field] || field)
+                                .join(', ')}
+                              {r.timeline.find((item) => item.note?.startsWith('Incomplete clinical assessment reviewed for emergency dispatch:'))?.note && (
+                                <div className="mt-1">
+                                  Emergency reason: {r.timeline
+                                    .find((item) => item.note?.startsWith('Incomplete clinical assessment reviewed for emergency dispatch:'))
+                                    ?.note?.replace(/^Incomplete clinical assessment reviewed for emergency dispatch:\s*/, '')}
+                                </div>
+                              )}
+                            </div>
+                          )}
+                          {r.urgencyConfirmed && r.clinicalReviewConfirmed && (
+                            <div className="mt-1 text-xs text-emerald-700">Clinician reviewed &amp; confirmed</div>
+                          )}
                         </TableCell>
                         <TableCell>
                           <div className="font-semibold text-slate-900">
@@ -1092,6 +1146,22 @@ export function DashboardClient({
                   )}
                 </TableBody>
               </Table>
+              <PaginationControls
+                currentPage={paginatedReferrals.currentPage}
+                totalPages={paginatedReferrals.totalPages}
+                totalItems={paginatedReferrals.totalItems}
+                startItem={paginatedReferrals.startItem}
+                endItem={paginatedReferrals.endItem}
+                pageSize={paginatedReferrals.pageSize}
+                itemLabelSingular="referral"
+                itemLabelPlural="referrals"
+                onPageChange={setReferralPage}
+                onPageSizeChange={(size) => {
+                  setReferralPageSize(size);
+                  setReferralPage(1);
+                }}
+                ariaLabel="Clinical referrals registry pagination"
+              />
             </CardContent>
           </Card>
         </TabsContent>
@@ -1100,7 +1170,7 @@ export function DashboardClient({
         <TabsContent value="facilities">
           <Card>
             <CardHeader className="border-b border-slate-100 pb-4">
-              <div className="flex flex-col justify-between gap-4 sm:flex-row sm:items-center">
+              <div className="flex flex-col justify-between gap-4 lg:flex-row lg:items-center">
                 <div>
                   <CardTitle>Live OpenStreetMap &amp; Registered Hospital Directory</CardTitle>
                   <CardDescription>
@@ -1124,13 +1194,22 @@ export function DashboardClient({
                     <Search className="pointer-events-none absolute left-3 top-3.5 h-4 w-4 text-slate-400" />
                     <Input
                       value={facilityQuery}
-                      onChange={(e) => setFacilityQuery(e.target.value)}
+                      onChange={(e) => {
+                        setFacilityQuery(e.target.value);
+                        setFacilityPage(1);
+                      }}
                       placeholder="Search hospital or locality..."
                       className="pl-9"
                     />
                   </div>
                   <div className="w-full sm:w-40">
-                    <Select value={levelFilter} onValueChange={setLevelFilter}>
+                    <Select
+                      value={levelFilter}
+                      onValueChange={(value) => {
+                        setLevelFilter(value);
+                        setFacilityPage(1);
+                      }}
+                    >
                       <SelectTrigger aria-label="Filter by level">
                         <SelectValue placeholder="All Levels" />
                       </SelectTrigger>
@@ -1158,9 +1237,11 @@ export function DashboardClient({
                   </TableRow>
                 </TableHeader>
                 <TableBody>
-                  {filteredFacilities.map((fac) => {
-                    const capVariant =
-                      fac.capacity === 'available'
+                  {paginatedFacilities.items.map((fac) => {
+                    const isCapacityVerified = fac.capacityVerified === true;
+                    const capVariant = !isCapacityVerified
+                      ? 'secondary'
+                      : fac.capacity === 'available'
                         ? 'success'
                         : fac.capacity === 'limited'
                         ? 'warning'
@@ -1211,8 +1292,8 @@ export function DashboardClient({
                         </TableCell>
                         <TableCell>
                           <Badge variant={capVariant} className="tabular-nums">
-                            {fac.capacity.toUpperCase()} (
-                            {fac.beds > 0 ? `${fac.beds} beds` : 'beds unverified'})
+                            {isCapacityVerified ? fac.capacity.toUpperCase() : 'CAPACITY UNKNOWN'} (
+                            {fac.beds > 0 ? `${fac.beds} listed beds` : 'bed count unverified'})
                           </Badge>
                           <div className="mt-1 text-xs text-slate-500">{fac.updatedAgo}</div>
                         </TableCell>
@@ -1227,19 +1308,33 @@ export function DashboardClient({
                               <Settings2 className="h-3.5 w-3.5" />
                               <span>Verify / Edit</span>
                             </Button>
-                            <div className="inline-flex rounded-lg border border-slate-200 bg-slate-50 p-1">
+                            <div
+                              role="group"
+                              aria-label={`Capacity availability for ${fac.name}`}
+                              className="inline-flex rounded-lg border border-slate-200 bg-slate-50 p-1"
+                            >
                               {(['available', 'limited', 'unavailable'] as CapacityStatus[]).map(
                                 (cap) => {
-                                  const isActive = fac.capacity === cap;
+                                  const isConfirmedCapacity = isCapacityVerified && fac.capacity === cap;
+                                  const activeVariant =
+                                    cap === 'available'
+                                      ? 'success'
+                                      : cap === 'limited'
+                                      ? 'warning'
+                                      : 'destructive';
                                   return (
                                     <Button
                                       key={cap}
                                       type="button"
                                       size="sm"
-                                      variant={isActive ? 'default' : 'ghost'}
-                                      disabled={updatingId === fac.id || isActive}
+                                      variant={isConfirmedCapacity ? activeVariant : 'ghost'}
+                                      aria-pressed={isConfirmedCapacity}
+                                      disabled={updatingId === fac.id || isConfirmedCapacity}
                                       onClick={() => handleToggleCapacity(fac, cap)}
-                                      className="h-8 px-2.5 text-xs capitalize"
+                                      className={cn(
+                                        'h-8 px-2.5 text-xs capitalize',
+                                        isConfirmedCapacity && 'disabled:opacity-100'
+                                      )}
                                     >
                                       {cap}
                                     </Button>
@@ -1263,6 +1358,22 @@ export function DashboardClient({
                   )}
                 </TableBody>
               </Table>
+              <PaginationControls
+                currentPage={paginatedFacilities.currentPage}
+                totalPages={paginatedFacilities.totalPages}
+                totalItems={paginatedFacilities.totalItems}
+                startItem={paginatedFacilities.startItem}
+                endItem={paginatedFacilities.endItem}
+                pageSize={paginatedFacilities.pageSize}
+                itemLabelSingular="facility"
+                itemLabelPlural="facilities"
+                onPageChange={setFacilityPage}
+                onPageSizeChange={(size) => {
+                  setFacilityPageSize(size);
+                  setFacilityPage(1);
+                }}
+                ariaLabel="Live hospital directory pagination"
+              />
             </CardContent>
           </Card>
         </TabsContent>

@@ -66,12 +66,10 @@ import { Textarea } from '@/components/ui/textarea';
 import { Waveform } from '@/components/Waveform';
 import {
   extractTranscript,
-  fetchSttStatus,
   matchHospitals,
   saveReferralDraft,
   sendReferral,
   syncOsmFacilities,
-  transcribeAudioClip,
   uploadReferralAudio,
 } from '@/lib/api';
 import {
@@ -81,6 +79,17 @@ import {
   matchVoiceCommand,
 } from '@/lib/i18n';
 import { blobToBase64, enqueueOfflineReferral } from '@/lib/offline';
+import { CRITICAL_FIELD_LABELS, getMissingCritical } from '@/lib/clinical-assessment';
+import { validateDispatchAssessment } from '@/lib/dispatch-validation';
+import { suggestUrgency } from '@/lib/urgency';
+import {
+  GPS_CACHE_KEY,
+  GPS_MAX_ACCURACY_METERS,
+  GPS_TIMEOUT_MS,
+  isUsableCachedGps,
+  isValidCoordinates,
+  parseCachedGpsLocation,
+} from '@/lib/location';
 import { translateTextsClient, useDynamicTranslations } from '@/lib/useTranslate';
 import {
   applyPersonalDictionary,
@@ -103,7 +112,6 @@ import {
   MatchFallback,
   ReferralFields,
   UrgencyLevel,
-  UrgencySuggestion,
 } from '@/lib/types';
 import { cn } from '@/lib/utils';
 
@@ -185,17 +193,6 @@ function emptyFields(): ReferralFields {
   };
 }
 
-function computeMissingCriticalLocal(f: ReferralFields): string[] {
-  const missing: string[] = [];
-  if (!f.patientName?.trim()) missing.push('patientName');
-  if (f.age === null || Number.isNaN(f.age)) missing.push('age');
-  if (!f.chiefComplaint?.trim()) missing.push('chiefComplaint');
-  if (f.vitals.bpSys === null || f.vitals.bpDia === null) missing.push('vitals');
-  if (!f.treatmentGiven || f.treatmentGiven.length === 0) missing.push('treatmentGiven');
-  if (!f.serviceNeeded || f.serviceNeeded.length === 0) missing.push('serviceNeeded');
-  return missing;
-}
-
 function FieldStatusIcon({ filled }: { filled: boolean }) {
   return filled ? (
     <CheckCircle2 className="mt-0.5 h-5 w-5 shrink-0 text-emerald-600" aria-label="Populated" />
@@ -248,8 +245,14 @@ export function CaptureFlow({ facilities }: { facilities: FacilityDTO[] }) {
     lat: number;
     lon: number;
     label: string;
+    source?: 'cached' | 'live' | 'manual';
+    accuracy?: number;
+    capturedAt?: number;
   } | null>(initialGpsOrigin);
   const [locatingGps, setLocatingGps] = useState(false);
+  const [manualLat, setManualLat] = useState('');
+  const [manualLon, setManualLon] = useState('');
+  const gpsRequestPendingRef = useRef(false);
   const [emptySyncQuery, setEmptySyncQuery] = useState('');
   const [syncingEmptyOsm, setSyncingEmptyOsm] = useState(false);
   const [step, setStep] = useState<FlowStep>('capture');
@@ -260,13 +263,6 @@ export function CaptureFlow({ facilities }: { facilities: FacilityDTO[] }) {
   const [interimText, setInterimText] = useState('');
   const [isListening, setIsListening] = useState(false);
   const [speechSupported, setSpeechSupported] = useState(true);
-  const [sttEngine, setSttEngine] = useState<{
-    configured: boolean;
-    provider: 'groq-whisper' | 'custom-whisper' | 'browser';
-    model: string | null;
-  }>({ configured: false, provider: 'browser', model: null });
-  const [transcribingExternal, setTranscribingExternal] = useState(false);
-  const recordingPrefixRef = useRef('');
   const [speechNotice, setSpeechNotice] = useState<string | null>(null);
   const [unclearSpeechWarning, setUnclearSpeechWarning] = useState<string | null>(null);
   const [spokenCaption, setSpokenCaption] = useState<string | null>(null);
@@ -287,11 +283,13 @@ export function CaptureFlow({ facilities }: { facilities: FacilityDTO[] }) {
 
   const [fields, setFields] = useState<ReferralFields>(emptyFields);
   const [missingCritical, setMissingCritical] = useState<string[]>([]);
-  const [urgencySuggestion, setUrgencySuggestion] = useState<UrgencySuggestion>({
-    level: 'GREEN',
-    reason: 'Pending clinician review.',
-  });
-  const [confirmedUrgency, setConfirmedUrgency] = useState<UrgencyLevel>('GREEN');
+  const [clinicalReviewConfirmed, setClinicalReviewConfirmed] = useState(false);
+  const urgencySuggestion = useMemo(
+    () => suggestUrgency(fields, transcript, getMissingCritical(fields, transcript), clinicalReviewConfirmed),
+    [fields, transcript, clinicalReviewConfirmed]
+  );
+  const [confirmedUrgency, setConfirmedUrgency] = useState<UrgencyLevel | null>(null);
+  const [incompleteOverrideReason, setIncompleteOverrideReason] = useState('');
   const [extractMode, setExtractMode] = useState<string>('rules');
   const [busy, setBusy] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
@@ -312,25 +310,13 @@ export function CaptureFlow({ facilities }: { facilities: FacilityDTO[] }) {
   const [savedOfflineNotice, setSavedOfflineNotice] = useState(false);
 
   useEffect(() => {
-    const browserSupported = isSpeechRecognitionSupported();
-    setSpeechSupported(browserSupported);
+    setSpeechSupported(isSpeechRecognitionSupported());
     setDictionary(loadPersonalDictionary());
-    fetchSttStatus()
-      .then((status) => {
-        setSttEngine(status);
-        if (!status.configured && !browserSupported) {
-          setSpeechNotice(
-            'Web Speech API is unavailable in this browser (requires Chrome on localhost/HTTPS) and GROQ_API_KEY is not set. Enter notes via keyboard or set GROQ_API_KEY for Whisper Large v3.'
-          );
-        }
-      })
-      .catch(() => {
-        if (!browserSupported) {
-          setSpeechNotice(
-            'Web Speech API is unavailable in this browser (requires Chrome on localhost/HTTPS). Enter notes via keyboard or external dictation.'
-          );
-        }
-      });
+    if (!isSpeechRecognitionSupported()) {
+      setSpeechNotice(
+        'Web Speech API is unavailable in this browser (requires Chrome on localhost/HTTPS). Enter notes via keyboard or external dictation (e.g., Wispr Flow).'
+      );
+    }
   }, []);
 
   useEffect(() => {
@@ -375,12 +361,11 @@ export function CaptureFlow({ facilities }: { facilities: FacilityDTO[] }) {
       speechHandleRef.current = null;
     }
 
-    let recordedBlob: Blob | null = null;
     if (audioRecorderRef.current) {
-      recordedBlob = await audioRecorderRef.current.stop();
+      const blob = await audioRecorderRef.current.stop();
       audioRecorderRef.current = null;
-      if (recordedBlob && recordedBlob.size > 0) {
-        setAudioBlob(recordedBlob);
+      if (blob && blob.size > 0) {
+        setAudioBlob(blob);
       }
     }
 
@@ -397,102 +382,61 @@ export function CaptureFlow({ facilities }: { facilities: FacilityDTO[] }) {
       setTranscript(next);
     }
 
-    if (sttEngine.configured && recordedBlob && recordedBlob.size > 0) {
-      setTranscribingExternal(true);
-      setSpeechNotice(null);
-      try {
-        const res = await transcribeAudioClip(recordedBlob, language, 'referral');
-        if (res.transcript.trim()) {
-          const combined = [recordingPrefixRef.current, res.transcript.trim()]
-            .filter(Boolean)
-            .join(' ')
-            .trim();
-          liveTranscriptRef.current = combined;
-          setTranscript(combined);
-          setLastConfidence(0.95);
-        }
-      } catch (err) {
-        const msg = err instanceof Error ? err.message : 'External Whisper transcription failed.';
-        setSpeechNotice(
-          liveTranscriptRef.current.trim()
-            ? `${msg} Kept browser Web Speech transcript.`
-            : msg
-        );
-      } finally {
-        setTranscribingExternal(false);
-      }
-    }
-
     return liveTranscriptRef.current;
-  }, [language, sttEngine.configured]);
+  }, []);
 
   const startRecordingSession = async () => {
     setUnclearSpeechWarning(null);
     setErrorMsg(null);
-    setSpeechNotice(null);
     if (!startTimeRef.current) {
       startTimeRef.current = Date.now();
     }
 
-    const browserSupported = isSpeechRecognitionSupported();
-    if (!sttEngine.configured && !browserSupported) {
+    if (!isSpeechRecognitionSupported()) {
       setSpeechSupported(false);
       setSpeechNotice(
-        'Web Speech API is not supported in this browser and GROQ_API_KEY is not set. Type directly into the clinical transcript field.'
+        'Web Speech API is not supported in this browser. Type or dictate directly into the clinical transcript field.'
       );
       return;
     }
 
     const basePrefix = liveTranscriptRef.current.trim();
-    recordingPrefixRef.current = basePrefix;
     setUsedVoiceCapture(true);
     setLastConfidence(null);
 
-    const rec = await startAudioClipRecorder((autoBlob) => {
-      if (autoBlob) setAudioBlob(autoBlob);
+    const handle = startSpeechSession({
+      language,
+      autoRestart: true,
+      onResult: ({ transcript: spokenFinal, interim, confidence }) => {
+        const combined = [basePrefix, spokenFinal].filter(Boolean).join(' ').trim();
+        liveTranscriptRef.current = combined;
+        setTranscript(combined);
+        setInterimText(interim);
+        if (confidence !== null) {
+          setLastConfidence(confidence);
+        }
+      },
+      onError: (code, msg) => {
+        if (code === 'not-allowed' || code === 'service-not-allowed' || code === 'audio-capture') {
+          setSpeechNotice(msg);
+          setIsListening(false);
+        } else if (code !== 'no-speech') {
+          setSpeechNotice(msg);
+        }
+      },
+      onEnd: () => {
+        setIsListening(false);
+        setInterimText('');
+      },
     });
-    audioRecorderRef.current = rec;
 
-    if (browserSupported) {
-      const handle = startSpeechSession({
-        language,
-        autoRestart: true,
-        onResult: ({ transcript: spokenFinal, interim, confidence }) => {
-          const combined = [basePrefix, spokenFinal].filter(Boolean).join(' ').trim();
-          liveTranscriptRef.current = combined;
-          setTranscript(combined);
-          setInterimText(interim);
-          if (confidence !== null) {
-            setLastConfidence(confidence);
-          }
-        },
-        onError: (code, msg) => {
-          if (code === 'not-allowed' || code === 'service-not-allowed' || code === 'audio-capture') {
-            if (!sttEngine.configured) {
-              setSpeechNotice(msg);
-              setIsListening(false);
-            }
-          } else if (code !== 'no-speech' && !sttEngine.configured) {
-            setSpeechNotice(msg);
-          }
-        },
-        onEnd: () => {
-          if (!sttEngine.configured) {
-            setIsListening(false);
-            setInterimText('');
-          }
-        },
-      });
-
-      if (handle) {
-        speechHandleRef.current = handle;
-      }
-    }
-
-    if (rec || speechHandleRef.current) {
+    if (handle) {
+      speechHandleRef.current = handle;
       setIsListening(true);
-    } else {
-      setSpeechNotice('Microphone permission was denied or no microphone was detected.');
+      const rec = await startAudioClipRecorder((autoBlob) => {
+        if (autoBlob) setAudioBlob(autoBlob);
+      });
+      audioRecorderRef.current = rec;
     }
   };
 
@@ -570,16 +514,17 @@ export function CaptureFlow({ facilities }: { facilities: FacilityDTO[] }) {
         existingFields: null,
       });
       setFields(res.fields);
-      setMissingCritical(res.missingCritical);
-      setUrgencySuggestion(res.urgencySuggestion);
-      setConfirmedUrgency(res.urgencySuggestion.level);
+      setMissingCritical(getMissingCritical(res.fields, cleanedTranscript));
+      setConfirmedUrgency(null);
+      setIncompleteOverrideReason('');
+      setClinicalReviewConfirmed(false);
       setExtractMode(res.mode);
       setStep('review');
     } catch {
       setErrorMsg(
         'Extraction service unreachable. Enter or verify SBAR fields manually below; your handoff can still be queued offline.'
       );
-      setMissingCritical(computeMissingCriticalLocal(fields));
+      setMissingCritical(getMissingCritical(fields, transcript));
       setStep('review');
     } finally {
       setBusy(false);
@@ -621,9 +566,10 @@ export function CaptureFlow({ facilities }: { facilities: FacilityDTO[] }) {
             existingFields: fields,
           });
           setFields(res.fields);
-          setMissingCritical(res.missingCritical);
-          setUrgencySuggestion(res.urgencySuggestion);
-          setConfirmedUrgency(res.urgencySuggestion.level);
+          setMissingCritical(getMissingCritical(res.fields, transcript));
+          setConfirmedUrgency(null);
+          setIncompleteOverrideReason('');
+          setClinicalReviewConfirmed(false);
         } catch (err) {
           setErrorMsg(err instanceof Error ? err.message : 'Could not apply voice correction.');
         } finally {
@@ -644,19 +590,27 @@ export function CaptureFlow({ facilities }: { facilities: FacilityDTO[] }) {
   const updateFieldsAndMissing = (updater: (prev: ReferralFields) => ReferralFields) => {
     setFields((prev) => {
       const next = updater(prev);
-      setMissingCritical(computeMissingCriticalLocal(next));
+      setMissingCritical(getMissingCritical(next, transcript));
+      setConfirmedUrgency(null);
+      setIncompleteOverrideReason('');
+      setClinicalReviewConfirmed(false);
       return next;
     });
   };
 
   const handleReviewContinue = () => {
-    const missing = computeMissingCriticalLocal(fields);
+    const missing = getMissingCritical(fields, transcript);
     setMissingCritical(missing);
     if (missing.length > 0) {
       setStep('followup');
     } else {
       setStep('urgency');
     }
+  };
+
+  const handleEmergencyReview = () => {
+    setMissingCritical(getMissingCritical(fields, transcript));
+    setStep('urgency');
   };
 
   const currentFollowUpField = missingCritical[0] || null;
@@ -698,9 +652,10 @@ export function CaptureFlow({ facilities }: { facilities: FacilityDTO[] }) {
         contextField: currentFollowUpField,
       });
       setFields(res.fields);
-      setMissingCritical(res.missingCritical);
-      setUrgencySuggestion(res.urgencySuggestion);
-      setConfirmedUrgency(res.urgencySuggestion.level);
+      setMissingCritical(getMissingCritical(res.fields, transcript));
+      setConfirmedUrgency(null);
+      setIncompleteOverrideReason('');
+      setClinicalReviewConfirmed(false);
       setFollowUpAnswer('');
 
       if (res.missingCritical.length === 0) {
@@ -775,34 +730,83 @@ export function CaptureFlow({ facilities }: { facilities: FacilityDTO[] }) {
     if (handle) speechHandleRef.current = handle;
   };
 
-  const handleCaptureLiveGps = () => {
-    setErrorMsg(null);
+  const requestFreshGps = () => {
     if (typeof navigator === 'undefined' || !navigator.geolocation) {
-      setErrorMsg('Browser Geolocation API is unavailable. Select a synced referring facility.');
+      setErrorMsg('Browser GPS is unavailable. Use a registered facility or enter coordinates manually.');
       return;
     }
+    if (gpsRequestPendingRef.current) return;
+    gpsRequestPendingRef.current = true;
     setLocatingGps(true);
     navigator.geolocation.getCurrentPosition(
       (pos) => {
-        const lat = Number(pos.coords.latitude.toFixed(6));
-        const lon = Number(pos.coords.longitude.toFixed(6));
-        const label = `Live GPS (${lat.toFixed(4)}, ${lon.toFixed(4)})`;
-        setGpsOrigin({ lat, lon, label });
-        setFacilityId(GPS_ORIGIN_ID);
+        const { latitude: lat, longitude: lon, accuracy } = pos.coords;
+        const capturedAt = Date.now();
+        if (!isValidCoordinates(lat, lon) || !Number.isFinite(accuracy) || accuracy > GPS_MAX_ACCURACY_METERS) {
+          setErrorMsg(`GPS accuracy is outside the ${GPS_MAX_ACCURACY_METERS} m limit. Correct the location manually or select a registered facility.`);
+        } else {
+          const location = { lat, lon, accuracy, capturedAt };
+          try { window.localStorage.setItem(GPS_CACHE_KEY, JSON.stringify(location)); } catch { /* cache is optional */ }
+          setGpsOrigin({ lat, lon, accuracy, capturedAt, source: 'live', label: `Live GPS ±${Math.round(accuracy)} m (${lat.toFixed(4)}, ${lon.toFixed(4)})` });
+          setFacilityId(GPS_ORIGIN_ID);
+          setErrorMsg(null);
+        }
         setLocatingGps(false);
+        gpsRequestPendingRef.current = false;
       },
       (geoErr) => {
         setLocatingGps(false);
-        setErrorMsg(`Unable to acquire live GPS: ${geoErr.message}`);
+        gpsRequestPendingRef.current = false;
+        setErrorMsg(`Unable to refresh GPS (${geoErr.message}). Use the cached location, a registered facility, or enter coordinates manually.`);
       },
-      { enableHighAccuracy: true, timeout: 12_000 }
+      { enableHighAccuracy: true, timeout: GPS_TIMEOUT_MS, maximumAge: 0 }
     );
   };
 
+  const handleCaptureLiveGps = () => {
+    setErrorMsg(null);
+    let cached: ReturnType<typeof parseCachedGpsLocation> = null;
+    try { cached = parseCachedGpsLocation(window.localStorage.getItem(GPS_CACHE_KEY)); } catch { /* storage is optional */ }
+    if (cached && isUsableCachedGps(cached)) {
+      const label = `Cached GPS ±${Math.round(cached.accuracy)} m (${cached.lat.toFixed(4)}, ${cached.lon.toFixed(4)})`;
+      setGpsOrigin({ ...cached, source: 'cached', label });
+      setFacilityId(GPS_ORIGIN_ID);
+    }
+    requestFreshGps();
+  };
+
+  const handleManualLocation = () => {
+    const lat = Number(manualLat);
+    const lon = Number(manualLon);
+    if (!isValidCoordinates(lat, lon)) {
+      setErrorMsg('Enter a valid latitude (−90 to 90) and longitude (−180 to 180).');
+      return;
+    }
+    setGpsOrigin({ lat, lon, source: 'manual', label: `Manual location (${lat.toFixed(4)}, ${lon.toFixed(4)})` });
+    setFacilityId(GPS_ORIGIN_ID);
+    setErrorMsg(null);
+  };
+
+  useEffect(() => {
+    if (!isListening || facilityId !== GPS_ORIGIN_ID || gpsOrigin?.source === 'manual') return;
+    if (gpsOrigin?.source === 'live' && gpsOrigin.capturedAt && Date.now() - gpsOrigin.capturedAt < 60_000) return;
+    requestFreshGps();
+  }, [isListening, facilityId, gpsOrigin?.source, gpsOrigin?.capturedAt]);
+
   const handleFindHospitals = async (overrideScheme?: string | null) => {
+    const updatedFields: ReferralFields = { ...fields, urgency: confirmedUrgency };
+    const validation = validateDispatchAssessment({
+      fields: updatedFields,
+      clinicalReviewConfirmed,
+      urgencyConfirmed: confirmedUrgency !== null,
+      incompleteOverrideReason,
+    });
+    if (!validation.ok) {
+      setErrorMsg(validation.error || 'Review the clinical assessment before continuing.');
+      return;
+    }
     setBusy(true);
     setErrorMsg(null);
-    const updatedFields: ReferralFields = { ...fields, urgency: confirmedUrgency };
     setFields(updatedFields);
 
     const schemeToUse = overrideScheme !== undefined ? overrideScheme : updatedFields.scheme;
@@ -871,7 +875,7 @@ export function CaptureFlow({ facilities }: { facilities: FacilityDTO[] }) {
       tempPart,
       treatmentPart,
       servicePart,
-      `Urgency ${confirmedUrgency}`,
+      `Urgency ${confirmedUrgency || 'not confirmed'}`,
       `Destination: ${hospName}`,
       schemePart,
       transportPart,
@@ -901,12 +905,26 @@ export function CaptureFlow({ facilities }: { facilities: FacilityDTO[] }) {
       setErrorMsg('Originating location (facility or live GPS) and receiving hospital are required.');
       return;
     }
+    if (!confirmedUrgency) {
+      setErrorMsg('Select and confirm a clinician-assessed urgency level before dispatch.');
+      return;
+    }
+    const finalFields: ReferralFields = { ...fields, urgency: confirmedUrgency };
+    const assessmentValidation = validateDispatchAssessment({
+      fields: finalFields,
+      clinicalReviewConfirmed,
+      urgencyConfirmed: true,
+      incompleteOverrideReason,
+    });
+    if (!assessmentValidation.ok) {
+      setErrorMsg(assessmentValidation.error || 'Review the clinical assessment before dispatch.');
+      return;
+    }
     setVitalsConfirmed(true);
     setBusy(true);
     setErrorMsg(null);
     stopSpeaking();
 
-    const finalFields: ReferralFields = { ...fields, urgency: confirmedUrgency };
     const finalTranscript = transcript.trim() || 'Structured entry';
     const finalSeconds = noteSeconds || 20;
 
@@ -936,6 +954,9 @@ export function CaptureFlow({ facilities }: { facilities: FacilityDTO[] }) {
         fields: finalFields,
         noteSeconds: finalSeconds,
         transcript: finalTranscript,
+        clinicalReviewConfirmed: true,
+        urgencyConfirmed: true,
+        incompleteOverrideReason,
       });
 
       router.push(`/status/${encodeURIComponent(draft.id)}`);
@@ -955,6 +976,9 @@ export function CaptureFlow({ facilities }: { facilities: FacilityDTO[] }) {
         noteSeconds: finalSeconds,
         audioBase64,
         audioMimeType: audioBlob?.type || null,
+        clinicalReviewConfirmed: true,
+        urgencyConfirmed: true,
+        incompleteOverrideReason,
       });
       window.dispatchEvent(new Event('refervoice-queue-updated'));
       setSavedOfflineNotice(true);
@@ -966,6 +990,8 @@ export function CaptureFlow({ facilities }: { facilities: FacilityDTO[] }) {
     fallbackDh,
     fields,
     confirmedUrgency,
+    clinicalReviewConfirmed,
+    incompleteOverrideReason,
     transcript,
     noteSeconds,
     facilityId,
@@ -1309,6 +1335,28 @@ export function CaptureFlow({ facilities }: { facilities: FacilityDTO[] }) {
                   ))}
                 </SelectContent>
               </Select>
+              <div className="grid grid-cols-1 gap-2 sm:grid-cols-[1fr_1fr_auto]">
+                <Input
+                  aria-label="Manual latitude"
+                  inputMode="decimal"
+                  placeholder="Manual latitude"
+                  value={manualLat}
+                  onChange={(event) => setManualLat(event.target.value)}
+                />
+                <Input
+                  aria-label="Manual longitude"
+                  inputMode="decimal"
+                  placeholder="Manual longitude"
+                  value={manualLon}
+                  onChange={(event) => setManualLon(event.target.value)}
+                />
+                <Button type="button" variant="outline" onClick={handleManualLocation}>
+                  Use manual location
+                </Button>
+              </div>
+              <p className="text-xs text-slate-500">
+                Registered facility coordinates are used directly. GPS is cached only for 15 minutes when accuracy is within 1 km; straight-line distances are not road travel times.
+              </p>
             </div>
 
             {/* Microphone Capture Console */}
@@ -1320,35 +1368,19 @@ export function CaptureFlow({ facilities }: { facilities: FacilityDTO[] }) {
                   : 'border-slate-200 bg-slate-50/60'
               )}
             >
-              <Badge variant={sttEngine.configured ? 'success' : 'outline'}>
-                <Mic className="h-3 w-3" />
-                <span>
-                  {sttEngine.configured
-                    ? `Multilingual STT: ${sttEngine.model || 'whisper-large-v3-turbo'}`
-                    : 'STT: Browser Web Speech (Add GROQ_API_KEY for Whisper Large v3)'}
-                </span>
-              </Badge>
               <Button
                 type="button"
                 variant={isListening ? 'destructive' : 'default'}
                 size="xl"
                 className="w-full max-w-md shadow-sm"
                 onClick={handleToggleMic}
-                disabled={transcribingExternal || (!sttEngine.configured && !speechSupported && !isListening)}
+                disabled={!speechSupported && !isListening}
               >
                 <Waveform active={isListening} />
-                <span>
-                  {transcribingExternal
-                    ? 'Transcribing with Whisper Large v3...'
-                    : isListening
-                    ? 'Stop Recording Note'
-                    : 'Start Microphone & Dictate'}
-                </span>
+                <span>{isListening ? 'Stop Recording Note' : 'Start Microphone & Dictate'}</span>
               </Button>
               <p className="text-xs text-slate-500">
-                {transcribingExternal
-                  ? 'Processing multilingual clinical audio via Whisper Large v3...'
-                  : isListening
+                {isListening
                   ? 'Recording live speech & original casualty audio clip (capped at 60s)...'
                   : 'Include patient name, age, gestation weeks, complaint, BP/pulse/SpO2, drugs given, and services needed.'}
               </p>
@@ -1478,6 +1510,15 @@ export function CaptureFlow({ facilities }: { facilities: FacilityDTO[] }) {
           </CardHeader>
 
           <CardContent className="space-y-6 pt-6">
+            {missingCritical.length > 0 && (
+              <Alert variant="warning">
+                <AlertTriangle className="h-4 w-4" />
+                <AlertTitle>Clinical information needs review before GREEN can be considered</AlertTitle>
+                <AlertDescription>
+                  Review or complete: {missingCritical.map((field) => CRITICAL_FIELD_LABELS[field] || field).join(', ')}.
+                </AlertDescription>
+              </Alert>
+            )}
             {unclearSpeechWarning && (
               <Alert variant="destructive">
                 <AlertTriangle className="h-4 w-4" />
@@ -1835,6 +1876,12 @@ export function CaptureFlow({ facilities }: { facilities: FacilityDTO[] }) {
               </span>
               <ArrowRight className="h-4 w-4" />
             </Button>
+            {missingCritical.length > 0 &&
+              (urgencySuggestion.level === 'RED' || urgencySuggestion.level === 'AMBER') && (
+                <Button type="button" variant="destructive" onClick={handleEmergencyReview}>
+                  Review known {urgencySuggestion.level} risk now
+                </Button>
+              )}
           </CardFooter>
         </Card>
       )}
@@ -1918,9 +1965,64 @@ export function CaptureFlow({ facilities }: { facilities: FacilityDTO[] }) {
           <CardContent className="space-y-5 pt-6">
             <Alert variant="info">
               <ShieldAlert className="h-4 w-4" />
-              <AlertTitle>Suggested Priority: {urgencySuggestion.level}</AlertTitle>
+              <AlertTitle>
+                Assessment: {urgencySuggestion.level === 'INCOMPLETE'
+                  ? 'Insufficient information to suggest GREEN'
+                  : `Suggested ${urgencySuggestion.level} priority`}
+              </AlertTitle>
               <AlertDescription>{urgencySuggestion.reason}</AlertDescription>
             </Alert>
+
+            <Button
+              type="button"
+              role="checkbox"
+              aria-checked={clinicalReviewConfirmed}
+              variant={clinicalReviewConfirmed ? 'success' : 'outline'}
+              className="h-auto w-full justify-start whitespace-normal py-3 text-left"
+              onClick={() => {
+                const next = !clinicalReviewConfirmed;
+                setClinicalReviewConfirmed(next);
+                if (!next) {
+                  setConfirmedUrgency(null);
+                  setIncompleteOverrideReason('');
+                }
+              }}
+            >
+              <CheckCircle2 className="h-4 w-4 shrink-0" />
+              <span>
+                I reviewed the available patient information and the values shown above.
+                This confirms my review; the software is not a diagnosis.
+              </span>
+            </Button>
+
+            {urgencySuggestion.missingCritical.length > 0 && (
+              <Alert variant="warning">
+                <AlertTriangle className="h-4 w-4" />
+                <AlertTitle>Review these critical handoff fields</AlertTitle>
+                <AlertDescription>
+                  {urgencySuggestion.missingCritical
+                    .map((field) => CRITICAL_FIELD_LABELS[field] || field)
+                    .join(', ')}
+                  . Complete the guided follow-up where possible. A clinician may proceed with a
+                  known RED or AMBER emergency after recording the reason below.
+                </AlertDescription>
+              </Alert>
+            )}
+
+            {urgencySuggestion.missingCritical.length > 0 && (
+              <div className="space-y-2 rounded-lg border border-amber-300 bg-amber-50/70 p-4">
+                <Label htmlFor="incomplete-override-reason">
+                  Clinician review reason for incomplete emergency dispatch
+                </Label>
+                <Textarea
+                  id="incomplete-override-reason"
+                  value={incompleteOverrideReason}
+                  onChange={(e) => setIncompleteOverrideReason(e.target.value)}
+                  placeholder="Document why dispatch must proceed before all critical fields are available."
+                  className="min-h-20 bg-white"
+                />
+              </div>
+            )}
 
             <div className="grid gap-3">
               {(
@@ -1949,21 +2051,28 @@ export function CaptureFlow({ facilities }: { facilities: FacilityDTO[] }) {
                 ] as const
               ).map((opt) => {
                 const isSelected = confirmedUrgency === opt.level;
+                const greenUnavailable =
+                  opt.level === 'GREEN' &&
+                  (urgencySuggestion.missingCritical.length > 0 || !clinicalReviewConfirmed);
                 return (
                   <Card
                     key={opt.level}
                     role="radio"
                     tabIndex={0}
                     aria-checked={isSelected}
-                    onClick={() => setConfirmedUrgency(opt.level)}
+                    aria-disabled={greenUnavailable}
+                    onClick={() => {
+                      if (!greenUnavailable) setConfirmedUrgency(opt.level);
+                    }}
                     onKeyDown={(e) => {
                       if (e.key === 'Enter' || e.key === ' ') {
                         e.preventDefault();
-                        setConfirmedUrgency(opt.level);
+                        if (!greenUnavailable) setConfirmedUrgency(opt.level);
                       }
                     }}
                     className={cn(
-                      'cursor-pointer transition-all',
+                      'transition-all',
+                      greenUnavailable ? 'cursor-not-allowed opacity-50' : 'cursor-pointer',
                       opt.accentBorder,
                       isSelected
                         ? 'border-blue-600 bg-blue-50/40 ring-2 ring-blue-600/20'
@@ -1997,7 +2106,13 @@ export function CaptureFlow({ facilities }: { facilities: FacilityDTO[] }) {
               type="button"
               size="lg"
               onClick={() => handleFindHospitals()}
-              disabled={busy}
+              disabled={
+                busy ||
+                !clinicalReviewConfirmed ||
+                !confirmedUrgency ||
+                (urgencySuggestion.missingCritical.length > 0 &&
+                  (confirmedUrgency === 'GREEN' || !incompleteOverrideReason.trim()))
+              }
             >
               <Building2 className="h-4 w-4" />
               <span>{busy ? 'Querying Network...' : 'Match Capable Receiving Hospitals'}</span>
@@ -2013,8 +2128,7 @@ export function CaptureFlow({ facilities }: { facilities: FacilityDTO[] }) {
           <CardHeader className="border-b border-slate-100 pb-5">
             <CardTitle className="text-xl">Capable Receiving Hospital Selection</CardTitle>
             <CardDescription>
-              Ranked from live PostgreSQL capability records by Haversine distance and real-time
-              maternity/ICU bed availability.
+              Matched against the PostgreSQL facility directory by clinical capability, then ranked by straight-line distance. Capacity is shown as unknown unless staff have verified it; this is not road distance or travel time.
             </CardDescription>
           </CardHeader>
 
@@ -2035,8 +2149,9 @@ export function CaptureFlow({ facilities }: { facilities: FacilityDTO[] }) {
                 )}
                 {matches.map((hosp, index) => {
                   const isSelected = selectedHospitalId === hosp.id;
-                  const capVariant =
-                    hosp.capacity === 'available'
+                  const capVariant = hosp.capacityVerified !== true
+                    ? 'secondary'
+                    : hosp.capacity === 'available'
                       ? 'success'
                       : hosp.capacity === 'limited'
                       ? 'warning'
@@ -2097,8 +2212,8 @@ export function CaptureFlow({ facilities }: { facilities: FacilityDTO[] }) {
                               {hosp.distanceKm} km
                             </Badge>
                             <Badge variant={capVariant} className="tabular-nums">
-                              {hosp.capacity.toUpperCase()} •{' '}
-                              {hosp.beds > 0 ? `${hosp.beds} beds` : 'Beds unverified'}
+                              {hosp.capacityVerified === true ? hosp.capacity.toUpperCase() : 'CAPACITY UNKNOWN'} •{' '}
+                              {hosp.beds > 0 ? `${hosp.beds} listed beds` : 'Bed count unverified'}
                             </Badge>
                           </div>
                         </div>
@@ -2251,14 +2366,16 @@ export function CaptureFlow({ facilities }: { facilities: FacilityDTO[] }) {
               <Badge variant="warning">Closed-Loop Pre-Transmission Check</Badge>
               <Badge
                 variant={
-                  confirmedUrgency === 'RED'
+                  !confirmedUrgency
+                    ? 'warning'
+                    : confirmedUrgency === 'RED'
                     ? 'critical'
                     : confirmedUrgency === 'AMBER'
                     ? 'warning'
                     : 'success'
                 }
               >
-                Acuity: {confirmedUrgency}
+                Acuity: {confirmedUrgency || 'Not confirmed'}
               </Badge>
             </div>
             <CardTitle className="pt-2 text-xl">Verify Vitals &amp; Confirm Referral Dispatch</CardTitle>
@@ -2349,6 +2466,21 @@ export function CaptureFlow({ facilities }: { facilities: FacilityDTO[] }) {
                 </p>
               </div>
             </div>
+
+            {missingCritical.length > 0 && (
+              <Alert variant="warning">
+                <AlertTriangle className="h-4 w-4" />
+                <AlertTitle>Incomplete clinical assessment</AlertTitle>
+                <AlertDescription>
+                  {missingCritical.map((field) => CRITICAL_FIELD_LABELS[field] || field).join(', ')}
+                  {' '}remain unrecorded or invalid. Dispatch requires a clinician-selected RED or AMBER
+                  urgency and the documented emergency review reason shown in the previous step.
+                  {incompleteOverrideReason.trim() && (
+                    <p className="mt-2"><strong>Review reason:</strong> {incompleteOverrideReason.trim()}</p>
+                  )}
+                </AlertDescription>
+              </Alert>
+            )}
 
             <Alert variant="info">
               <Volume2 className="h-4 w-4" />

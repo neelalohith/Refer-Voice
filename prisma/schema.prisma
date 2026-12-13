@@ -33,16 +33,11 @@ enum UrgencyLevel {
   GREEN
 }
 
-enum UserRole {
-  REFERRER
-  RECEIVER
-  ADMIN
-}
-
 enum ReferralStatus {
   draft
   sent
   seen
+  acknowledged
   accepted
   need_info
   declined
@@ -50,54 +45,40 @@ enum ReferralStatus {
 }
 
 model Facility {
-  id                   String         @id
+  id                   String            @id
   name                 String
   level                FacilityLevel
   role                 FacilityRole
   lat                  Float
   lon                  Float
+  location             Unsupported("geography(Point,4326)")?
   services             String[]
   schemes              String[]
-  capacity             CapacityStatus @default(available)
-  beds                 Int            @default(0)
-  phone                String         @default("")
+  capacity             CapacityStatus    @default(available)
+  beds                 Int               @default(0)
+  phone                String            @default("")
   address              String
-  source               String         @default("manual")
-  osmId                String?        @unique
+  source               String            @default("manual")
+  osmId                String?           @unique
   operator             String?
-  capabilitiesVerified Boolean        @default(false)
-  updatedAt            DateTime       @updatedAt
-  createdAt            DateTime       @default(now())
-  outgoingReferrals    Referral[]     @relation("ReferrerFacility")
-  incomingReferrals    Referral[]     @relation("ChosenFacility")
-  staffUsers           User[]
+  capabilitiesVerified Boolean           @default(false)
+  capacityVerified     Boolean           @default(false)
+  updatedAt            DateTime          @updatedAt
+  createdAt            DateTime          @default(now())
+  outgoingReferrals    Referral[]        @relation("ReferrerFacility")
+  incomingReferrals    Referral[]        @relation("ChosenFacility")
+  transferAttempts     TransferAttempt[]
 
   @@index([role])
   @@index([capacity])
-}
-
-model User {
-  id           String     @id @default(cuid())
-  email        String     @unique
-  name         String
-  passwordHash String
-  role         UserRole
-  facilityId   String?
-  facility     Facility?  @relation(fields: [facilityId], references: [id])
-  referrals    Referral[] @relation("CreatedByUser")
-  createdAt    DateTime   @default(now())
-
-  @@index([role])
-  @@index([facilityId])
+  @@index([location], type: Gist, map: "Facility_location_gist")
 }
 
 model Referral {
   id                 String             @id
-  createdAt            DateTime           @default(now())
-  updatedAt            DateTime           @updatedAt
-  createdByUserId      String?
-  createdByUser        User?              @relation("CreatedByUser", fields: [createdByUserId], references: [id])
-  referrerFacilityId   String?
+  createdAt          DateTime           @default(now())
+  updatedAt          DateTime           @updatedAt
+  referrerFacilityId String?
   referrerFacility   Facility?          @relation("ReferrerFacility", fields: [referrerFacilityId], references: [id])
   originLat          Float?
   originLon          Float?
@@ -128,18 +109,30 @@ model Referral {
   status             ReferralStatus     @default(draft)
   noteSeconds        Int?
   outcomeText        String?
-  hasAudio             Boolean            @default(false)
-  audioMimeType        String?
-  audioData            Bytes?
-  accessTokenNonce     String?
-  accessTokenExpiresAt DateTime?
-  accessRevokedAt      DateTime?
-  accessCount          Int                @default(0)
-  lastAccessedAt       DateTime?
-  timeline             ReferralTimeline[]
+  hasAudio           Boolean            @default(false)
+  audioMimeType      String?
+  audioData          Bytes?
+  timeline           ReferralTimeline[]
+  transferAttempts   TransferAttempt[]
 
   @@index([status])
   @@index([createdAt])
+}
+
+model TransferAttempt {
+  id            String         @id @default(cuid())
+  referralId    String
+  referral      Referral       @relation(fields: [referralId], references: [id], onDelete: Cascade)
+  sequence      Int
+  facilityId    String
+  facility      Facility       @relation(fields: [facilityId], references: [id])
+  status        ReferralStatus @default(sent)
+  receiverToken String         @unique
+  createdAt     DateTime       @default(now())
+  updatedAt     DateTime       @updatedAt
+
+  @@unique([referralId, sequence])
+  @@index([referralId, createdAt])
 }
 
 model ReferralTimeline {

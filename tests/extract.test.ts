@@ -138,6 +138,12 @@ test('6. Voice correction merges cleanly over existingFields (BP update)', () =>
   assert.ok(corrected.fields.serviceNeeded.includes('icu'));
 });
 
+test('Follow-up can explicitly record that no treatment has been given', () => {
+  const res = extractWithRules({ transcript: 'none', contextField: 'treatmentGiven' });
+  assert.deepEqual(res.fields.treatmentGiven, ['None recorded']);
+  assert.ok(!res.missingCritical.includes('treatmentGiven'));
+});
+
 test('7. Context-aware follow-up extraction fills patientName and age directly', () => {
   const step1 = extractWithRules({
     language: 'hi',
@@ -208,7 +214,7 @@ test('10. Negated bleeding/MgSO4 does not trigger false RED or treatment', () =>
   assert.equal(res.fields.patientName, 'Asha Patel');
   assert.ok(!res.fields.treatmentGiven.includes('MgSO4'));
   assert.ok(res.fields.treatmentGiven.includes('IV fluids'));
-  assert.equal(res.urgencySuggestion.level, 'GREEN');
+  assert.equal(res.urgencySuggestion.level, 'INCOMPLETE');
 });
 
 test('11. Kannada native script referral with Kannada digits, seizures, MgSO4, C-section, ICU, and Ayushman', () => {

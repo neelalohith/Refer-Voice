@@ -1,4 +1,5 @@
 import { ReferralFields, UrgencySuggestion } from './types';
+import { getMissingCritical } from './clinical-assessment';
 
 /**
  * Clinical urgency suggestion engine across 6 Indian clinical languages
@@ -29,8 +30,11 @@ const FEVER_TEXT_REGEX =
 
 export function suggestUrgency(
   fields: Partial<ReferralFields> = {},
-  transcript = ''
+  transcript = '',
+  knownMissingCritical?: string[],
+  observationsConfirmed = false
 ): UrgencySuggestion {
+  const missingCritical = knownMissingCritical || getMissingCritical(fields, transcript);
   const vitals = fields.vitals || { bpSys: null, bpDia: null, pulse: null, spo2: null, temp: null };
   const bpSys = typeof vitals.bpSys === 'number' ? vitals.bpSys : null;
   const bpDia = typeof vitals.bpDia === 'number' ? vitals.bpDia : null;
@@ -64,6 +68,8 @@ export function suggestUrgency(
     return {
       level: 'RED',
       reason: `RED suggested due to ${redReasons.join(' and ')} — clinician confirmation required.`,
+      missingCritical,
+      observationsConfirmed,
     };
   }
 
@@ -99,7 +105,20 @@ export function suggestUrgency(
   if (amberReasons.length > 0) {
     return {
       level: 'AMBER',
-      reason: `AMBER suggested due to ${amberReasons.join(' and ')} — clinician confirmation required.`,
+      reason: `AMBER suggested due to ${amberReasons.join(' and ')} — clinician confirmation required.${missingCritical.length ? ' Clinical information is incomplete and requires review.' : ''}`,
+      missingCritical,
+      observationsConfirmed,
+    };
+  }
+
+  if (missingCritical.length > 0 || !observationsConfirmed) {
+    return {
+      level: 'INCOMPLETE',
+      reason: missingCritical.length > 0
+        ? 'Insufficient complete clinical information to suggest GREEN. Review the missing or invalid critical observations.'
+        : 'Clinical observations are present but have not yet been confirmed by the clinician; GREEN is not suggested until review.',
+      missingCritical,
+      observationsConfirmed,
     };
   }
 
@@ -107,5 +126,7 @@ export function suggestUrgency(
     level: 'GREEN',
     reason:
       'GREEN suggested: no RED or AMBER vital/symptom thresholds crossed — clinician confirmation required.',
+    missingCritical,
+    observationsConfirmed,
   };
 }

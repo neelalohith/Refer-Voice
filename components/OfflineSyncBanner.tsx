@@ -55,6 +55,9 @@ export function OfflineSyncBanner() {
           fields: item.fields,
           noteSeconds: item.noteSeconds,
           transcript: item.transcript,
+          urgencyConfirmed: item.urgencyConfirmed === true,
+          clinicalReviewConfirmed: item.clinicalReviewConfirmed === true,
+          incompleteOverrideReason: item.incompleteOverrideReason,
         });
         removeOfflineReferral(item.localId);
         newlySent.push(referral.id);

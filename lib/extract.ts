@@ -5,6 +5,8 @@ import {
   Vitals,
 } from './types';
 import { suggestUrgency } from './urgency';
+import { getMissingCritical } from './clinical-assessment';
+export { getMissingCritical } from './clinical-assessment';
 
 export const CRITICAL_FIELDS = [
   'patientName',
@@ -246,35 +248,6 @@ export function createEmptyFields(): ReferralFields {
     callback: null,
     transport: null,
   };
-}
-
-export function getMissingCritical(fields: ReferralFields): string[] {
-  const missing: string[] = [];
-  if (!fields.patientName || !String(fields.patientName).trim()) {
-    missing.push('patientName');
-  }
-  if (typeof fields.age !== 'number' || Number.isNaN(fields.age)) {
-    missing.push('age');
-  }
-  if (!fields.chiefComplaint || !String(fields.chiefComplaint).trim()) {
-    missing.push('chiefComplaint');
-  }
-  const v = fields.vitals || { bpSys: null, bpDia: null, pulse: null, spo2: null, temp: null };
-  if (
-    typeof v.bpSys !== 'number' ||
-    Number.isNaN(v.bpSys) ||
-    typeof v.bpDia !== 'number' ||
-    Number.isNaN(v.bpDia)
-  ) {
-    missing.push('vitals');
-  }
-  if (!Array.isArray(fields.treatmentGiven) || fields.treatmentGiven.length === 0) {
-    missing.push('treatmentGiven');
-  }
-  if (!Array.isArray(fields.serviceNeeded) || fields.serviceNeeded.length === 0) {
-    missing.push('serviceNeeded');
-  }
-  return missing;
 }
 
 export function mergeFields(
@@ -795,10 +768,9 @@ function extractTreatmentGiven(text: string, contextField: string | null): strin
   }
   if (found.length === 0 && contextField === 'treatmentGiven') {
     const cleaned = text.trim();
-    if (
-      cleaned.length >= 2 &&
-      !/^(?:none|nothing|kuch\s+nahi|nahi|ಏನೂ\s*ಇಲ್ಲ|எதுவும்\s*இல்லை|ఏమీ\s*లేదు)$/iu.test(cleaned)
-    ) {
+    if (/^(?:none|nothing|no\s+treatment|kuch\s+nahi|nahi|ಏನೂ\s*ಇಲ್ಲ|எதுவும்\s*இல்லை|ఏమీ\s*లేదు)$/iu.test(cleaned)) {
+      found.push('None recorded');
+    } else if (cleaned.length >= 2) {
       found.push(cleaned);
     }
   }
@@ -977,11 +949,8 @@ export function extractWithRules({
   const combinedExtracted = runSingleTextRules(normalizedPrimary, contextField);
 
   const merged = mergeFields(existingFields, combinedExtracted);
-  const urgencySuggestion = suggestUrgency(merged, normalizedPrimary);
-  if (!merged.urgency) {
-    merged.urgency = urgencySuggestion.level;
-  }
-  const missingCritical = getMissingCritical(merged);
+  const missingCritical = getMissingCritical(merged, normalizedPrimary);
+  const urgencySuggestion = suggestUrgency(merged, normalizedPrimary, missingCritical, false);
 
   return {
     fields: merged,

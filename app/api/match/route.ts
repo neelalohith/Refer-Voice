@@ -1,7 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { matchFacilities } from '@/lib/match';
+import { matchFacilitiesWithFallback } from '@/lib/spatial-match';
 import { prisma } from '@/lib/prisma';
-import { serializeFacility } from '@/lib/serializers';
 
 export const dynamic = 'force-dynamic';
 
@@ -42,19 +42,17 @@ export async function POST(req: NextRequest) {
     const fromLon =
       typeof body.fromLon === 'number' && Number.isFinite(body.fromLon) ? body.fromLon : null;
 
-    const rows = await prisma.facility.findMany();
     const nowMs = Date.now();
-    const facilities = rows.map((f) => serializeFacility(f, nowMs));
-
-    const result = matchFacilities({
-      facilities,
+    const options = {
       serviceNeeded: (body.serviceNeeded as string[] | undefined) || [],
       scheme: typeof body.scheme === 'string' ? body.scheme : null,
       fromFacilityId,
       fromLat,
       fromLon,
       nowMs,
-    });
+    };
+    const { result, usedPostgis } = await matchFacilitiesWithFallback(options);
+    if (!usedPostgis) console.warn('PostGIS matching unavailable; using the Haversine fallback.');
 
     return NextResponse.json(result);
   } catch (err) {

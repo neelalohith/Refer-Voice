@@ -1,12 +1,12 @@
 services:
   db:
-    image: postgres:16-alpine
+    image: postgis/postgis:16-3.7-alpine
     environment:
       POSTGRES_USER: "${POSTGRES_USER:-postgres}"
       POSTGRES_PASSWORD: "${POSTGRES_PASSWORD:-postgres}"
       POSTGRES_DB: "${POSTGRES_DB:-app_db}"
     volumes:
-      - refervoice_pgdata:/var/lib/postgresql/data
+      - refervoice_pgdata_postgis:/var/lib/postgresql/data
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-postgres} -d ${POSTGRES_DB:-app_db}"]
       interval: 5s
@@ -17,13 +17,13 @@ services:
     build:
       context: .
       dockerfile: Dockerfile
-      target: migrator
+      target: builder
     environment:
       DATABASE_URL: "postgresql://${POSTGRES_USER:-postgres}:${POSTGRES_PASSWORD:-postgres}@db:5432/${POSTGRES_DB:-app_db}?schema=public"
       OSM_SYNC_QUERY: "${OSM_SYNC_QUERY:-}"
       DATA_GOV_API_KEY: "${DATA_GOV_API_KEY:-}"
       DATA_GOV_HOSPITAL_RESOURCE_ID: "${DATA_GOV_HOSPITAL_RESOURCE_ID:-}"
-    command: sh -c "npx prisma db push --skip-generate && npx tsx prisma/seed.ts"
+    command: sh -c "npx prisma db execute --file prisma/postgis-extension.sql --schema prisma/schema.prisma && npx prisma db push --skip-generate && npx prisma db execute --file prisma/postgis.sql --schema prisma/schema.prisma && if [ -n \"$$OSM_SYNC_QUERY\" ]; then npx tsx prisma/seed.ts \"$$OSM_SYNC_QUERY\"; fi"
     depends_on:
       db:
         condition: service_healthy
@@ -34,17 +34,18 @@ services:
       context: .
       dockerfile: Dockerfile
       target: runner
+      args:
+        NEXT_PUBLIC_GPS_TIMEOUT_MS: "${NEXT_PUBLIC_GPS_TIMEOUT_MS:-8000}"
+        NEXT_PUBLIC_GPS_CACHE_MAX_AGE_MS: "${NEXT_PUBLIC_GPS_CACHE_MAX_AGE_MS:-900000}"
+        NEXT_PUBLIC_GPS_MAX_ACCURACY_METERS: "${NEXT_PUBLIC_GPS_MAX_ACCURACY_METERS:-1000}"
     ports:
       - "3000:3000"
     environment:
       DATABASE_URL: "postgresql://${POSTGRES_USER:-postgres}:${POSTGRES_PASSWORD:-postgres}@db:5432/${POSTGRES_DB:-app_db}?schema=public"
       DATA_GOV_API_KEY: "${DATA_GOV_API_KEY:-}"
       DATA_GOV_HOSPITAL_RESOURCE_ID: "${DATA_GOV_HOSPITAL_RESOURCE_ID:-}"
-      GROQ_API_KEY: "${GROQ_API_KEY:-}"
-      STT_API_URL: "${STT_API_URL:-}"
-      STT_MODEL: "${STT_MODEL:-whisper-large-v3-turbo}"
-      LLM_API_URL: "${LLM_API_URL:-}"
-      LLM_MODEL: "${LLM_MODEL:-openai/gpt-oss-120b}"
+      REFERRAL_ACK_TIMEOUT_MS: "${REFERRAL_ACK_TIMEOUT_MS:-300000}"
+      HOSPITAL_SEARCH_RADII_KM: "${HOSPITAL_SEARCH_RADII_KM:-50,250,1000,5000}"
       PORT: "3000"
       HOSTNAME: "0.0.0.0"
     depends_on:
@@ -53,3 +54,4 @@ services:
 
 volumes:
   refervoice_pgdata:
+  refervoice_pgdata_postgis:

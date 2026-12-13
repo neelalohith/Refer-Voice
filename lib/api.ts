@@ -186,6 +186,9 @@ export async function sendReferral(
     fields?: ReferralFields;
     noteSeconds?: number | null;
     transcript?: string;
+    urgencyConfirmed: boolean;
+    clinicalReviewConfirmed: boolean;
+    incompleteOverrideReason?: string | null;
   }
 ): Promise<{ referral: ReferralDTO }> {
   return apiJson(`/api/referrals/${encodeURIComponent(referralId)}/send`, {
@@ -196,13 +199,20 @@ export async function sendReferral(
 
 export async function fetchReferralById(
   referralId: string,
-  viewer?: 'receiver'
+  viewer?: 'receiver',
+  attempt?: { id: string; token: string } | null
 ): Promise<{
   referral: ReferralDTO;
   referrerFacility: FacilityDTO | null;
   chosenFacility: FacilityDTO | null;
 }> {
-  const qs = viewer ? `?viewer=${encodeURIComponent(viewer)}` : '';
+  const query = new URLSearchParams();
+  if (viewer) query.set('viewer', viewer);
+  if (attempt) {
+    query.set('attempt', attempt.id);
+    query.set('token', attempt.token);
+  }
+  const qs = query.size ? `?${query.toString()}` : '';
   return apiJson(`/api/referrals/${encodeURIComponent(referralId)}${qs}`, {
     cache: 'no-store',
   });
@@ -210,37 +220,36 @@ export async function fetchReferralById(
 
 export async function respondToReferral(
   referralId: string,
-  action: 'accept' | 'need_info' | 'declined',
+  action: 'acknowledge' | 'accept' | 'need_info' | 'declined',
   note?: string,
-  accessToken?: string | null
+  attempt?: { id: string; token: string } | null,
+  staffName?: string
 ): Promise<{ referral: ReferralDTO }> {
   return apiJson(`/api/referrals/${encodeURIComponent(referralId)}/respond`, {
     method: 'POST',
-    headers: accessToken ? { 'x-referral-token': accessToken } : undefined,
-    body: JSON.stringify({ action, note }),
+    body: JSON.stringify({ action, note, staffName, ...(attempt ? { attemptId: attempt.id, receiverToken: attempt.token } : {}) }),
   });
 }
 
 export async function submitReferralOutcome(
   referralId: string,
   text: string,
-  accessToken?: string | null
+  attempt?: { id: string; token: string } | null
 ): Promise<{ referral: ReferralDTO }> {
   return apiJson(`/api/referrals/${encodeURIComponent(referralId)}/outcome`, {
     method: 'POST',
-    headers: accessToken ? { 'x-referral-token': accessToken } : undefined,
-    body: JSON.stringify({ text }),
+    body: JSON.stringify({ text, ...(attempt ? { attemptId: attempt.id, receiverToken: attempt.token } : {}) }),
   });
 }
 
-export async function manageReferralAccess(
-  referralId: string,
-  action: 'revoke' | 'rotate',
-  ttlHours?: number
-): Promise<{ referral: ReferralDTO }> {
-  return apiJson(`/api/referrals/${encodeURIComponent(referralId)}/access`, {
+export async function fetchAlternativeHospitals(referralId: string): Promise<MatchResponse> {
+  return apiJson(`/api/referrals/${encodeURIComponent(referralId)}/alternatives`, { cache: 'no-store' });
+}
+
+export async function rerouteReferral(referralId: string, facilityId: string): Promise<{ referral: ReferralDTO; receiverUrl: string }> {
+  return apiJson(`/api/referrals/${encodeURIComponent(referralId)}/reroute`, {
     method: 'POST',
-    body: JSON.stringify({ action, ttlHours }),
+    body: JSON.stringify({ facilityId }),
   });
 }
 
@@ -249,49 +258,4 @@ export async function fetchDashboardReferrals(): Promise<{
   stats: DashboardStats;
 }> {
   return apiJson('/api/referrals', { cache: 'no-store' });
-}
-
-export async function fetchSttStatus(): Promise<{
-  configured: boolean;
-  provider: 'groq-whisper' | 'custom-whisper' | 'browser';
-  model: string | null;
-}> {
-  return apiJson('/api/transcribe', { cache: 'no-store' });
-}
-
-export async function transcribeAudioClip(
-  audioBlob: Blob,
-  language?: LanguageCode | string,
-  mode: 'referral' | 'outcome' = 'referral'
-): Promise<{
-  transcript: string;
-  detectedLanguage: string | null;
-  model: string;
-  provider: string;
-}> {
-  const form = new FormData();
-  form.append('audio', audioBlob, 'recording.webm');
-  if (language) form.append('language', language);
-  form.append('mode', mode);
-
-  const res = await fetch('/api/transcribe', {
-    method: 'POST',
-    body: form,
-  });
-  const data = (await res.json().catch(() => ({}))) as {
-    transcript?: string;
-    detectedLanguage?: string | null;
-    model?: string;
-    provider?: string;
-    error?: string;
-  };
-  if (!res.ok) {
-    throw new Error(data.error || `Transcription failed (${res.status})`);
-  }
-  return {
-    transcript: data.transcript || '',
-    detectedLanguage: data.detectedLanguage ?? null,
-    model: data.model || 'whisper-large-v3-turbo',
-    provider: data.provider || 'groq-whisper',
-  };
 }

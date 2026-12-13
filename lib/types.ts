@@ -4,10 +4,12 @@ export type FacilityLevel = 'PHC' | 'CHC' | 'DH' | 'MC' | 'Private';
 export type FacilityRole = 'referrer' | 'receiver';
 export type CapacityStatus = 'available' | 'limited' | 'unavailable';
 export type UrgencyLevel = 'RED' | 'AMBER' | 'GREEN';
+export type UrgencyAssessmentLevel = UrgencyLevel | 'INCOMPLETE';
 export type ReferralStatus =
   | 'draft'
   | 'sent'
   | 'seen'
+  | 'acknowledged'
   | 'accepted'
   | 'need_info'
   | 'declined'
@@ -30,6 +32,7 @@ export interface FacilityDTO {
   osmId?: string | null;
   operator?: string | null;
   capabilitiesVerified?: boolean;
+  capacityVerified?: boolean;
   updatedAt: string;
   updatedAgo?: string;
 }
@@ -60,8 +63,10 @@ export interface ReferralFields {
 }
 
 export interface UrgencySuggestion {
-  level: UrgencyLevel;
+  level: UrgencyAssessmentLevel;
   reason: string;
+  missingCritical: string[];
+  observationsConfirmed?: boolean;
 }
 
 export interface ExtractResponse {
@@ -80,6 +85,7 @@ export interface FacilityMatch {
   level: FacilityLevel;
   distanceKm: number;
   capacity: CapacityStatus;
+  capacityVerified?: boolean;
   beds: number;
   services: string[];
   schemes: string[];
@@ -138,6 +144,8 @@ export interface ReferralDTO {
   transcript: string;
   fields: ReferralFields;
   missingCritical: string[];
+  urgencyConfirmed?: boolean;
+  clinicalReviewConfirmed?: boolean;
   chosenFacilityId: string | null;
   chosenFacilityName?: string | null;
   status: ReferralStatus;
@@ -146,12 +154,13 @@ export interface ReferralDTO {
   outcomeText: string | null;
   hasAudio: boolean;
   audioMimeType?: string | null;
-  accessToken?: string | null;
-  accessTokenExpiresAt?: string | null;
-  accessRevokedAt?: string | null;
-  accessCount?: number;
-  lastAccessedAt?: string | null;
-  piiMasked?: boolean;
+  activeAttempt?: {
+    id: string;
+    sequence: number;
+    facilityId: string;
+    status: ReferralStatus;
+    receiverToken?: string;
+  } | null;
 }
 
 export interface DashboardStats {

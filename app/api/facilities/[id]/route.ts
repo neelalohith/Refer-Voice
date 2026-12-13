@@ -1,6 +1,5 @@
 import { CapacityStatus, FacilityLevel, FacilityRole } from '@prisma/client';
 import { NextRequest, NextResponse } from 'next/server';
-import { canUserModifyFacility, getServerSession } from '@/lib/auth';
 import { VALID_CAPACITIES } from '@/lib/constants';
 import { prisma } from '@/lib/prisma';
 import { serializeFacility } from '@/lib/serializers';
@@ -16,13 +15,6 @@ export async function PATCH(
 ) {
   try {
     const { id } = await context.params;
-    const user = await getServerSession();
-    if (!canUserModifyFacility(user, id)) {
-      return NextResponse.json(
-        { error: 'Only District Admins or this hospital’s assigned officer can modify capabilities.' },
-        { status: user ? 403 : 401 }
-      );
-    }
     const existing = await prisma.facility.findUnique({ where: { id } });
     if (!existing) {
       return NextResponse.json({ error: `Facility not found: ${id}` }, { status: 404 });
@@ -80,6 +72,7 @@ export async function PATCH(
         return NextResponse.json({ error: 'Invalid capacity status.' }, { status: 400 });
       }
       data.capacity = cap;
+      data.capacityVerified = true;
     }
     if (body.services !== undefined) {
       if (!Array.isArray(body.services)) {
@@ -118,17 +111,11 @@ export async function DELETE(
 ) {
   try {
     const { id } = await context.params;
-    const user = await getServerSession();
-    if (!user || user.role !== 'ADMIN') {
-      return NextResponse.json(
-        { error: 'District Admin role is required to delete facilities.' },
-        { status: user ? 403 : 401 }
-      );
-    }
     const refCount = await prisma.referral.count({
       where: { OR: [{ referrerFacilityId: id }, { chosenFacilityId: id }] },
     });
-    if (refCount > 0) {
+    const attemptCount = await prisma.transferAttempt.count({ where: { facilityId: id } });
+    if (refCount > 0 || attemptCount > 0) {
       return NextResponse.json(
         { error: `Cannot delete facility ${id} because ${refCount} referral(s) reference it.` },
         { status: 409 }
