@@ -1,5 +1,11 @@
+import Link from 'next/link';
+import { redirect } from 'next/navigation';
 import React from 'react';
+import { ShieldAlert } from 'lucide-react';
 import { DashboardClient } from '@/components/DashboardClient';
+import { Button } from '@/components/ui/button';
+import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
+import { getServerSession } from '@/lib/auth';
 import { prisma } from '@/lib/prisma';
 import {
   computeDashboardStats,
@@ -27,6 +33,36 @@ const EMPTY_STATS: DashboardStats = {
 };
 
 export default async function DashboardPage() {
+  const user = await getServerSession();
+  if (!user) {
+    redirect('/login?next=/dashboard');
+  }
+  if (user.role !== 'ADMIN') {
+    return (
+      <div className="mx-auto max-w-2xl px-4 py-12 sm:px-6">
+        <Card className="border-rose-200 shadow-sm">
+          <CardHeader>
+            <CardTitle className="flex items-center gap-2">
+              <ShieldAlert className="h-5 w-5 text-rose-600" />
+              <span>District Command Admin Access Required</span>
+            </CardTitle>
+            <CardDescription>
+              You are signed in as <strong>{user.name}</strong> ({user.role}). The District Command
+              Center is strictly restricted to District Health Admins.
+            </CardDescription>
+          </CardHeader>
+          <CardContent>
+            <Button asChild variant="outline">
+              <Link href={user.role === 'RECEIVER' ? '/receiver' : '/'}>
+                Go to Your Authorized View
+              </Link>
+            </Button>
+          </CardContent>
+        </Card>
+      </div>
+    );
+  }
+
   let dbConnected = false;
   let dbError: string | null = null;
   let referrals: ReferralDTO[] = [];
@@ -49,7 +85,7 @@ export default async function DashboardPage() {
     ]);
 
     const nowMs = Date.now();
-    referrals = referralRows.map(serializeReferral);
+    referrals = referralRows.map((r) => serializeReferral(r, { maskPii: true }));
     stats = computeDashboardStats(referrals);
     facilities = facilityRows.map((f) => serializeFacility(f, nowMs));
     dbConnected = true;

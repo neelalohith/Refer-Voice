@@ -1,6 +1,8 @@
 import { UrgencyLevel } from '@prisma/client';
 import { NextRequest, NextResponse } from 'next/server';
+import { canUserAccessReferral, getServerSession } from '@/lib/auth';
 import { createEmptyFields, getMissingCritical, mergeFields } from '@/lib/extract';
+import { computeDefaultExpiry, generateTokenNonce, PHI_SECURITY_HEADERS } from '@/lib/privacy';
 import { prisma } from '@/lib/prisma';
 import { serializeReferral } from '@/lib/serializers';
 import { ReferralFields } from '@/lib/types';
@@ -15,10 +17,23 @@ export async function POST(
   context: { params: Promise<{ id: string }> }
 ) {
   try {
+    const user = await getServerSession();
+    if (!user) {
+      return NextResponse.json(
+        { error: 'Authentication required to dispatch referral.' },
+        { status: 401, headers: PHI_SECURITY_HEADERS }
+      );
+    }
     const { id } = await context.params;
     const existing = await prisma.referral.findUnique({ where: { id } });
     if (!existing) {
       return NextResponse.json({ error: `Referral not found: ${id}` }, { status: 404 });
+    }
+    if (!canUserAccessReferral(user, existing) || user.role === 'RECEIVER') {
+      return NextResponse.json(
+        { error: 'Forbidden: only the originating clinician can dispatch this referral.' },
+        { status: 403, headers: PHI_SECURITY_HEADERS }
+      );
     }
 
     if (existing.status !== 'draft') {
@@ -96,9 +111,12 @@ export async function POST(
         chosenFacilityId: facility.id,
         noteSeconds,
         status: 'sent',
+        accessTokenNonce: existing.accessTokenNonce || generateTokenNonce(),
+        accessTokenExpiresAt: computeDefaultExpiry(),
+        accessRevokedAt: null,
         timeline: {
           create: {
-            event: `Sent to ${facility.name}`,
+            event: `Sent to ${facility.name} (24h encrypted casualty link issued)`,
             status: 'sent',
           },
         },
@@ -110,7 +128,10 @@ export async function POST(
       },
     });
 
-    return NextResponse.json({ referral: serializeReferral(updated) });
+    return NextResponse.json(
+      { referral: serializeReferral(updated, { includeAccessToken: true }) },
+      { headers: PHI_SECURITY_HEADERS }
+    );
   } catch (err) {
     const msg = err instanceof Error ? err.message : 'Unable to send referral.';
     return NextResponse.json({ error: msg }, { status: 500 });

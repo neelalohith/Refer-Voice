@@ -1,5 +1,6 @@
 import type { Facility, Referral, ReferralTimeline } from '@prisma/client';
 import { formatUpdatedAgo } from './match';
+import { createReferralAccessToken, maskPatientName, maskPhoneNumber } from './privacy';
 import {
   DashboardStats,
   FacilityDTO,
@@ -38,12 +39,23 @@ export type ReferralWithRelations = Referral & {
   chosenFacility?: Facility | null;
 };
 
-export function serializeReferral(row: ReferralWithRelations): ReferralDTO {
+export function serializeReferral(
+  row: ReferralWithRelations,
+  options?: { maskPii?: boolean; includeAccessToken?: boolean }
+): ReferralDTO {
+  const maskPii = Boolean(options?.maskPii);
+  const includeAccessToken = Boolean(options?.includeAccessToken);
+
   const fallbackOrigin =
     row.originLabel ||
     (row.originLat != null && row.originLon != null
       ? `GPS (${row.originLat.toFixed(4)}, ${row.originLon.toFixed(4)})`
       : row.referrerFacilityId || 'Live Field Origin');
+
+  const accessToken =
+    includeAccessToken && row.accessTokenNonce && !row.accessRevokedAt
+      ? createReferralAccessToken(row.id, row.accessTokenNonce)
+      : null;
 
   return {
     id: row.id,
@@ -54,9 +66,9 @@ export function serializeReferral(row: ReferralWithRelations): ReferralDTO {
     originLon: row.originLon,
     originLabel: row.originLabel,
     language: row.language as LanguageCode,
-    transcript: row.transcript,
+    transcript: maskPii ? '[Protected PHI — open authorized referral link]' : row.transcript,
     fields: {
-      patientName: row.patientName,
+      patientName: maskPii ? maskPatientName(row.patientName) : row.patientName,
       age: row.age,
       sex: (row.sex as 'F' | 'M' | 'O' | null) ?? null,
       gestationWeeks: row.gestationWeeks,
@@ -74,7 +86,7 @@ export function serializeReferral(row: ReferralWithRelations): ReferralDTO {
       serviceNeeded: row.serviceNeeded,
       urgency: row.urgency,
       scheme: row.scheme,
-      callback: row.callback,
+      callback: maskPii ? maskPhoneNumber(row.callback) : row.callback,
       transport: row.transport,
     },
     missingCritical: row.missingCritical,
@@ -94,6 +106,12 @@ export function serializeReferral(row: ReferralWithRelations): ReferralDTO {
     outcomeText: row.outcomeText,
     hasAudio: row.hasAudio,
     audioMimeType: row.audioMimeType,
+    accessToken,
+    accessTokenExpiresAt: row.accessTokenExpiresAt?.toISOString() ?? null,
+    accessRevokedAt: row.accessRevokedAt?.toISOString() ?? null,
+    accessCount: row.accessCount,
+    lastAccessedAt: row.lastAccessedAt?.toISOString() ?? null,
+    piiMasked: maskPii,
   };
 }
 

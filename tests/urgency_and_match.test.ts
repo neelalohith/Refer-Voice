@@ -6,7 +6,24 @@ import {
 } from '../lib/gov-directory';
 import { haversineKm, matchFacilities } from '../lib/match';
 import { OverpassElement, ParsedOsmFacility, parseOverpassElements } from '../lib/osm-sync';
+import {
+  canUserAccessReferral,
+  canUserModifyFacility,
+  createSessionToken,
+  hashPassword,
+  verifyPassword,
+  verifySessionToken,
+} from '../lib/auth';
+import { getAiTriageConfig, sanitizeAiTriagePayload } from '../lib/ai-triage';
+import {
+  createReferralAccessToken,
+  generateTokenNonce,
+  maskPatientName,
+  maskPhoneNumber,
+  verifyReferralAccessToken,
+} from '../lib/privacy';
 import { computeDashboardStats } from '../lib/serializers';
+import { getSttConfig, mapLanguageToWhisperIso } from '../lib/stt';
 import { FacilityDTO, ReferralDTO } from '../lib/types';
 import { suggestUrgency } from '../lib/urgency';
 
@@ -440,7 +457,7 @@ function osmFacility(overrides: Partial<ParsedOsmFacility>): ParsedOsmFacility {
   };
 }
 
-test('data.gov.in parser maps directory fields and drops placeholder values', () => {
+test('data.gov.in parser maps both standard and underscored National Hospital Directory fields', () => {
   const parsed = parseGovHospitalRecords([
     {
       hospital_name: 'Example Maternity Home',
@@ -451,16 +468,30 @@ test('data.gov.in parser maps directory fields and drops placeholder values', ()
       latitude: '12.9705',
       longitude: '77.5905',
     },
-    { hospital_name: 'No Data Clinic', telephone: 'NA', total_num_beds: '0' },
+    {
+      hospital_name: 'Apollo Speciality Hospital',
+      telephone: '0',
+      _total_num_beds: '250',
+      specialties: 'Gynecology, Pediatric surgery',
+      _location_coordinates: '12.9279, 77.5937',
+      _address_original_first_line: 'Jayanagar 3rd Block',
+      district: 'Bengaluru Urban',
+      state: 'Karnataka',
+    },
+    { hospital_name: 'No Data Clinic', telephone: 'NA', _total_num_beds: '0' },
     { telephone: '123' },
   ]);
 
-  assert.equal(parsed.length, 2);
+  assert.equal(parsed.length, 3);
   assert.equal(parsed[0].phone, '080-23456789');
   assert.equal(parsed[0].beds, 30);
   assert.deepEqual(parsed[0].services.sort(), ['blood_bank', 'obstetrician']);
-  assert.equal(parsed[1].phone, '');
-  assert.equal(parsed[1].beds, 0);
+  assert.equal(parsed[1].beds, 250);
+  assert.equal(parsed[1].lat, 12.9279);
+  assert.ok(parsed[1].services.includes('obstetrician'));
+  assert.ok(parsed[1].services.includes('nicu'));
+  assert.equal(parsed[2].phone, '');
+  assert.equal(parsed[2].beds, 0);
 });
 
 test('data.gov.in enrichment fills only missing phone, beds, and capabilities for confident matches', () => {
@@ -513,4 +544,230 @@ test('data.gov.in enrichment ignores same-name hospitals farther than 2.5 km', (
   const { facilities, enrichedCount } = enrichOsmFacilitiesWithGovRecords([osmFacility({})], gov);
   assert.equal(enrichedCount, 0);
   assert.equal(facilities[0].phone, '');
+});
+
+test('External STT config ignores placeholders and maps 6 Indian languages cleanly', () => {
+  const prevKey = process.env.GROQ_API_KEY;
+  const prevUrl = process.env.STT_API_URL;
+  const prevModel = process.env.STT_MODEL;
+  try {
+    process.env.GROQ_API_KEY = 'your_groq_api_key_here';
+    delete process.env.STT_API_URL;
+    delete process.env.STT_MODEL;
+    assert.equal(getSttConfig().configured, false);
+    assert.equal(getSttConfig().provider, 'browser');
+
+    process.env.GROQ_API_KEY = 'gsk_test_12345';
+    const groq = getSttConfig();
+    assert.equal(groq.configured, true);
+    assert.equal(groq.provider, 'groq-whisper');
+    assert.equal(groq.model, 'whisper-large-v3-turbo');
+
+    process.env.STT_API_URL = 'http://whisper:8000/v1/audio/transcriptions';
+    assert.equal(getSttConfig().provider, 'custom-whisper');
+  } finally {
+    if (prevKey === undefined) delete process.env.GROQ_API_KEY;
+    else process.env.GROQ_API_KEY = prevKey;
+    if (prevUrl === undefined) delete process.env.STT_API_URL;
+    else process.env.STT_API_URL = prevUrl;
+    if (prevModel === undefined) delete process.env.STT_MODEL;
+    else process.env.STT_MODEL = prevModel;
+  }
+
+  assert.equal(mapLanguageToWhisperIso('hi'), 'hi');
+  assert.equal(mapLanguageToWhisperIso('kn'), 'kn');
+  assert.equal(mapLanguageToWhisperIso('ta'), 'ta');
+  assert.equal(mapLanguageToWhisperIso('te'), 'te');
+  assert.equal(mapLanguageToWhisperIso('en'), 'en');
+  assert.equal(mapLanguageToWhisperIso('hinglish'), undefined);
+});
+
+test('AI extraction & severity triage config and payload sanitizer validate fields strictly', () => {
+  const prevKey = process.env.GROQ_API_KEY;
+  const prevUrl = process.env.LLM_API_URL;
+  const prevModel = process.env.LLM_MODEL;
+  try {
+    process.env.GROQ_API_KEY = 'your_groq_api_key_here';
+    delete process.env.LLM_API_URL;
+    delete process.env.LLM_MODEL;
+    assert.equal(getAiTriageConfig().configured, false);
+    assert.equal(getAiTriageConfig().provider, 'fallback');
+
+    process.env.GROQ_API_KEY = 'gsk_test_key';
+    const groq = getAiTriageConfig();
+    assert.equal(groq.configured, true);
+    assert.equal(groq.provider, 'groq-llm');
+    assert.equal(groq.model, 'openai/gpt-oss-120b');
+  } finally {
+    if (prevKey === undefined) delete process.env.GROQ_API_KEY;
+    else process.env.GROQ_API_KEY = prevKey;
+    if (prevUrl === undefined) delete process.env.LLM_API_URL;
+    else process.env.LLM_API_URL = prevUrl;
+    if (prevModel === undefined) delete process.env.LLM_MODEL;
+    else process.env.LLM_MODEL = prevModel;
+  }
+
+  const sanitized = sanitizeAiTriagePayload({
+    fields: {
+      patientName: 'Lakshmi Devi',
+      age: 26,
+      sex: 'F',
+      gestationWeeks: 36,
+      chiefComplaint: 'Severe headache with convulsions and heavy bleeding',
+      vitals: { bpSys: 170, bpDia: 114, pulse: 118, spo2: 94, temp: 37.8 },
+      treatmentGiven: ['MgSO4', 'IV fluids'],
+      serviceNeeded: ['obstetrician', 'emergency_csection', 'blood_bank', 'invalid_service'],
+      scheme: 'PMJAY',
+      callback: '9876543210',
+      transport: '108 ambulance',
+    },
+    urgencySuggestion: {
+      level: 'RED',
+      reason: 'Eclampsia with severe hypertension (170/114) and active haemorrhage.',
+    },
+  });
+
+  assert.equal(sanitized.fields.patientName, 'Lakshmi Devi');
+  assert.equal(sanitized.fields.vitals?.bpSys, 170);
+  assert.deepEqual(sanitized.fields.serviceNeeded, [
+    'obstetrician',
+    'emergency_csection',
+    'blood_bank',
+  ]);
+  assert.equal(sanitized.urgencySuggestion?.level, 'RED');
+  assert.match(sanitized.urgencySuggestion?.reason || '', /Eclampsia/i);
+});
+
+test('Referral privacy: HMAC signed token verifies, expires, revokes, rotates, and masks PII', () => {
+  const nonce = generateTokenNonce();
+  const token = createReferralAccessToken('ref-sec-1', nonce);
+  const future = new Date(Date.now() + 60_000);
+  const past = new Date(Date.now() - 60_000);
+
+  assert.deepEqual(
+    verifyReferralAccessToken({
+      referralId: 'ref-sec-1',
+      nonce,
+      token,
+      expiresAt: future,
+      revokedAt: null,
+    }),
+    { valid: true }
+  );
+
+  // Wrong token or wrong referral ID rejected
+  assert.equal(
+    verifyReferralAccessToken({
+      referralId: 'ref-sec-1',
+      nonce,
+      token: 'tampered-token-12345678901234567',
+      expiresAt: future,
+      revokedAt: null,
+    }).valid,
+    false
+  );
+  assert.equal(
+    verifyReferralAccessToken({
+      referralId: 'ref-other',
+      nonce,
+      token,
+      expiresAt: future,
+      revokedAt: null,
+    }).valid,
+    false
+  );
+
+  // Expired and revoked links rejected
+  assert.equal(
+    verifyReferralAccessToken({
+      referralId: 'ref-sec-1',
+      nonce,
+      token,
+      expiresAt: past,
+      revokedAt: null,
+    }).reason,
+    'expired'
+  );
+  assert.equal(
+    verifyReferralAccessToken({
+      referralId: 'ref-sec-1',
+      nonce,
+      token,
+      expiresAt: future,
+      revokedAt: new Date(),
+    }).reason,
+    'revoked'
+  );
+
+  // PII masking
+  assert.equal(maskPatientName('Lakshmi Devi'), 'L***** D***');
+  assert.equal(maskPhoneNumber('9876543210'), '******3210');
+});
+
+test('RBAC & Session Auth: scrypt passwords, HMAC sessions, and strict role/facility isolation', () => {
+  const hashed = hashPassword('ClinicalPass123');
+  assert.equal(verifyPassword('ClinicalPass123', hashed), true);
+  assert.equal(verifyPassword('WrongPass', hashed), false);
+
+  const token = createSessionToken({ id: 'usr-1', role: 'REFERRER' });
+  const verified = verifySessionToken(token);
+  assert.equal(verified?.uid, 'usr-1');
+  assert.equal(verified?.role, 'REFERRER');
+  assert.equal(verifySessionToken(`${token}tampered`), null);
+
+  const referrerA = {
+    id: 'usr-ref-a',
+    email: 'a@phc.in',
+    name: 'Dr A',
+    role: 'REFERRER' as const,
+    facilityId: 'phc-1',
+  };
+  const referrerB = {
+    id: 'usr-ref-b',
+    email: 'b@phc.in',
+    name: 'Dr B',
+    role: 'REFERRER' as const,
+    facilityId: 'phc-2',
+  };
+  const receiverHosp1 = {
+    id: 'usr-rec-1',
+    email: 'er@hosp1.in',
+    name: 'Dr ER 1',
+    role: 'RECEIVER' as const,
+    facilityId: 'hosp-1',
+  };
+  const receiverHosp2 = {
+    id: 'usr-rec-2',
+    email: 'er@hosp2.in',
+    name: 'Dr ER 2',
+    role: 'RECEIVER' as const,
+    facilityId: 'hosp-2',
+  };
+  const admin = {
+    id: 'usr-admin',
+    email: 'admin@dist.gov.in',
+    name: 'District Officer',
+    role: 'ADMIN' as const,
+    facilityId: null,
+  };
+
+  const referral = {
+    createdByUserId: 'usr-ref-a',
+    referrerFacilityId: 'phc-1',
+    chosenFacilityId: 'hosp-1',
+  };
+
+  // Strict referral isolation
+  assert.equal(canUserAccessReferral(null, referral), false);
+  assert.equal(canUserAccessReferral(referrerA, referral), true);
+  assert.equal(canUserAccessReferral(referrerB, referral), false);
+  assert.equal(canUserAccessReferral(receiverHosp1, referral), true);
+  assert.equal(canUserAccessReferral(receiverHosp2, referral), false);
+  assert.equal(canUserAccessReferral(admin, referral), true);
+
+  // Strict facility modification isolation
+  assert.equal(canUserModifyFacility(referrerA, 'hosp-1'), false);
+  assert.equal(canUserModifyFacility(receiverHosp1, 'hosp-1'), true);
+  assert.equal(canUserModifyFacility(receiverHosp2, 'hosp-1'), false);
+  assert.equal(canUserModifyFacility(admin, 'hosp-1'), true);
 });

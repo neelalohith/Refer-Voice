@@ -1,5 +1,6 @@
 import { CapacityStatus, FacilityLevel, FacilityRole } from '@prisma/client';
 import { NextRequest, NextResponse } from 'next/server';
+import { canUserModifyFacility, getServerSession } from '@/lib/auth';
 import { VALID_CAPACITIES } from '@/lib/constants';
 import { prisma } from '@/lib/prisma';
 import { serializeFacility } from '@/lib/serializers';
@@ -15,6 +16,13 @@ export async function PATCH(
 ) {
   try {
     const { id } = await context.params;
+    const user = await getServerSession();
+    if (!canUserModifyFacility(user, id)) {
+      return NextResponse.json(
+        { error: 'Only District Admins or this hospital’s assigned officer can modify capabilities.' },
+        { status: user ? 403 : 401 }
+      );
+    }
     const existing = await prisma.facility.findUnique({ where: { id } });
     if (!existing) {
       return NextResponse.json({ error: `Facility not found: ${id}` }, { status: 404 });
@@ -110,6 +118,13 @@ export async function DELETE(
 ) {
   try {
     const { id } = await context.params;
+    const user = await getServerSession();
+    if (!user || user.role !== 'ADMIN') {
+      return NextResponse.json(
+        { error: 'District Admin role is required to delete facilities.' },
+        { status: user ? 403 : 401 }
+      );
+    }
     const refCount = await prisma.referral.count({
       where: { OR: [{ referrerFacilityId: id }, { chosenFacilityId: id }] },
     });

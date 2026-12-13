@@ -40,6 +40,11 @@ services:
       DATABASE_URL: "postgresql://${POSTGRES_USER:-postgres}:${POSTGRES_PASSWORD:-postgres}@db:5432/${POSTGRES_DB:-app_db}?schema=public"
       DATA_GOV_API_KEY: "${DATA_GOV_API_KEY:-}"
       DATA_GOV_HOSPITAL_RESOURCE_ID: "${DATA_GOV_HOSPITAL_RESOURCE_ID:-}"
+      GROQ_API_KEY: "${GROQ_API_KEY:-}"
+      STT_API_URL: "${STT_API_URL:-}"
+      STT_MODEL: "${STT_MODEL:-whisper-large-v3-turbo}"
+      LLM_API_URL: "${LLM_API_URL:-}"
+      LLM_MODEL: "${LLM_MODEL:-openai/gpt-oss-120b}"
       PORT: "3000"
       HOSTNAME: "0.0.0.0"
     depends_on:

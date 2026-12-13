@@ -1,13 +1,14 @@
 import type { Metadata } from 'next';
 import React from 'react';
+import { AppFooter } from '@/components/AppFooter';
 import { AppHeader } from '@/components/AppHeader';
 import { OfflineSyncBanner } from '@/components/OfflineSyncBanner';
 import './globals.css';
 
 export const metadata: Metadata = {
-  title: 'ReferVoice — Enterprise Clinical Referral & EmOC Coordination',
+  title: 'ReferVoice — Clinical Referral Platform',
   description:
-    'Voice-first hospital referral handoff system powered by Next.js App Router, Tailwind CSS, Prisma, and PostgreSQL.',
+    'Voice-first clinical hospital referral and SBAR handoff platform powered by Next.js, Tailwind CSS, Prisma, and PostgreSQL.',
 };
 
 export default function RootLayout({ children }: { children: React.ReactNode }) {
@@ -17,6 +18,7 @@ export default function RootLayout({ children }: { children: React.ReactNode }) 
         <AppHeader />
         <OfflineSyncBanner />
         <main className="flex-1">{children}</main>
+        <AppFooter />
       </body>
     </html>
   );

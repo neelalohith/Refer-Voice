@@ -146,6 +146,12 @@ export interface ReferralDTO {
   outcomeText: string | null;
   hasAudio: boolean;
   audioMimeType?: string | null;
+  accessToken?: string | null;
+  accessTokenExpiresAt?: string | null;
+  accessRevokedAt?: string | null;
+  accessCount?: number;
+  lastAccessedAt?: string | null;
+  piiMasked?: boolean;
 }
 
 export interface DashboardStats {

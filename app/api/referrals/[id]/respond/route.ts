@@ -1,5 +1,11 @@
 import { ReferralStatus } from '@prisma/client';
 import { NextRequest, NextResponse } from 'next/server';
+import { getServerSession } from '@/lib/auth';
+import {
+  extractTokenFromRequest,
+  PHI_SECURITY_HEADERS,
+  verifyReferralAccessToken,
+} from '@/lib/privacy';
 import { prisma } from '@/lib/prisma';
 import { serializeReferral } from '@/lib/serializers';
 
@@ -13,7 +19,27 @@ export async function POST(
     const { id } = await context.params;
     const existing = await prisma.referral.findUnique({ where: { id } });
     if (!existing) {
-      return NextResponse.json({ error: `Referral not found: ${id}` }, { status: 404 });
+      return NextResponse.json(
+        { error: `Referral not found: ${id}` },
+        { status: 404, headers: PHI_SECURITY_HEADERS }
+      );
+    }
+    const user = await getServerSession();
+    const check = verifyReferralAccessToken({
+      referralId: existing.id,
+      nonce: existing.accessTokenNonce,
+      token: extractTokenFromRequest(req),
+      expiresAt: existing.accessTokenExpiresAt,
+      revokedAt: existing.accessRevokedAt,
+    });
+    const authorized =
+      check.valid ||
+      (user?.role === 'RECEIVER' && Boolean(user.facilityId && user.facilityId === existing.chosenFacilityId));
+    if (!authorized) {
+      return NextResponse.json(
+        { error: `Unauthorized casualty action (${check.reason || 'invalid'}).` },
+        { status: 403, headers: PHI_SECURITY_HEADERS }
+      );
     }
     if (existing.status === 'draft') {
       return NextResponse.json(

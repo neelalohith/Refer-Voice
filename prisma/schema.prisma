@@ -33,6 +33,12 @@ enum UrgencyLevel {
   GREEN
 }
 
+enum UserRole {
+  REFERRER
+  RECEIVER
+  ADMIN
+}
+
 enum ReferralStatus {
   draft
   sent
@@ -64,16 +70,34 @@ model Facility {
   createdAt            DateTime       @default(now())
   outgoingReferrals    Referral[]     @relation("ReferrerFacility")
   incomingReferrals    Referral[]     @relation("ChosenFacility")
+  staffUsers           User[]
 
   @@index([role])
   @@index([capacity])
 }
 
+model User {
+  id           String     @id @default(cuid())
+  email        String     @unique
+  name         String
+  passwordHash String
+  role         UserRole
+  facilityId   String?
+  facility     Facility?  @relation(fields: [facilityId], references: [id])
+  referrals    Referral[] @relation("CreatedByUser")
+  createdAt    DateTime   @default(now())
+
+  @@index([role])
+  @@index([facilityId])
+}
+
 model Referral {
   id                 String             @id
-  createdAt          DateTime           @default(now())
-  updatedAt          DateTime           @updatedAt
-  referrerFacilityId String?
+  createdAt            DateTime           @default(now())
+  updatedAt            DateTime           @updatedAt
+  createdByUserId      String?
+  createdByUser        User?              @relation("CreatedByUser", fields: [createdByUserId], references: [id])
+  referrerFacilityId   String?
   referrerFacility   Facility?          @relation("ReferrerFacility", fields: [referrerFacilityId], references: [id])
   originLat          Float?
   originLon          Float?
@@ -104,10 +128,15 @@ model Referral {
   status             ReferralStatus     @default(draft)
   noteSeconds        Int?
   outcomeText        String?
-  hasAudio           Boolean            @default(false)
-  audioMimeType      String?
-  audioData          Bytes?
-  timeline           ReferralTimeline[]
+  hasAudio             Boolean            @default(false)
+  audioMimeType        String?
+  audioData            Bytes?
+  accessTokenNonce     String?
+  accessTokenExpiresAt DateTime?
+  accessRevokedAt      DateTime?
+  accessCount          Int                @default(0)
+  lastAccessedAt       DateTime?
+  timeline             ReferralTimeline[]
 
   @@index([status])
   @@index([createdAt])
