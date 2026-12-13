@@ -18,7 +18,7 @@ export default async function ReferrerHomePage() {
         where: {
           OR: [{ role: 'referrer' }, { level: 'PHC' }],
         },
-        orderBy: { name: 'asc' },
+        orderBy: [{ name: 'asc' }, { id: 'asc' }],
       }),
       prisma.facility.count(),
     ]);

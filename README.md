@@ -138,7 +138,7 @@ docker compose up --build
 
 What this automatically does:
 1. **`db` (`postgres:16-alpine`):** Starts PostgreSQL with a persistent Docker volume (`refervoice_pgdata`) on the internal Compose network.
-2. **`db-init`:** Runs `npx prisma db push --skip-generate` once `db` is healthy to create all tables.
+2. **`db-init`:** Runs `npx prisma db push --skip-generate && npx tsx prisma/seed.ts` once `db` is healthy to create all tables and idempotently load the deterministic OpenStreetMap baseline snapshot (`prisma/osm-baseline.json`, 313 real facilities) so every machine starts with the exact same facility directory without overwriting future edits.
 3. **`web`:** Builds and starts the Next.js 15 standalone production server on **http://localhost:3000**.
 
 *(Optional)* Pre-sync a city's hospitals during startup:

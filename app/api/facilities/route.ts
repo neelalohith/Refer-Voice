@@ -13,7 +13,7 @@ const VALID_ROLES = new Set<FacilityRole>(['referrer', 'receiver']);
 export async function GET() {
   try {
     const rows = await prisma.facility.findMany({
-      orderBy: [{ role: 'asc' }, { name: 'asc' }],
+      orderBy: [{ role: 'asc' }, { name: 'asc' }, { id: 'asc' }],
     });
     const nowMs = Date.now();
     return NextResponse.json({

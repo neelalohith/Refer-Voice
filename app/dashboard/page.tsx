@@ -44,7 +44,7 @@ export default async function DashboardPage() {
         },
       }),
       prisma.facility.findMany({
-        orderBy: [{ role: 'asc' }, { name: 'asc' }],
+        orderBy: [{ role: 'asc' }, { name: 'asc' }, { id: 'asc' }],
       }),
     ]);
 

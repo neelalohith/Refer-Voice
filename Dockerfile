@@ -4,6 +4,12 @@ RUN apk add --no-cache openssl
 COPY package.json package-lock.json ./
 RUN npm ci
 
+FROM deps AS migrator
+COPY prisma ./prisma
+COPY lib ./lib
+COPY tsconfig.json ./tsconfig.json
+RUN npx prisma generate
+
 FROM node:20-alpine AS builder
 WORKDIR /app
 RUN apk add --no-cache openssl
